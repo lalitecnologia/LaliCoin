@@ -382,6 +382,8 @@
   .usuario-grid .cel.venceu{color:#e5484d;}
   .usuario-row.aberto > .usuario-grid{background:rgba(128,128,128,.08);}
   .usuario-detalhe{padding:12px 8px 16px;}
+  #view-as-banner{display:none; position:sticky; top:0; z-index:9999; background:#b45309; color:#fff; padding:8px 14px; font-size:13px; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;}
+  #view-as-banner button{background:#fff; color:#b45309; border:none; border-radius:6px; padding:5px 10px; font-weight:600; cursor:pointer; font-size:12px;}
   @media (max-width:560px){
     .usuario-grid{grid-template-columns:minmax(0,1fr) auto;}
     .usuario-grid.cabecalho{display:none;}
@@ -586,6 +588,7 @@
 
 <!-- ================= APP ================= -->
 <div id="app">
+  <div id="view-as-banner"><span id="view-as-texto"></span><button type="button" onclick="sairDaVisualizacao()">Voltar à minha conta</button></div>
   <div class="app-header">
     <div class="topbar">
       <div class="brand">
@@ -1234,7 +1237,7 @@
 /* =========================================================
    VERSÃO DO APP — aumente esse número a cada atualização
    ========================================================= */
-const APP_VERSION = 'v123';
+const APP_VERSION = 'v124';
 document.querySelectorAll('.version-tag').forEach(el => el.textContent = 'LaliCoin ' + APP_VERSION);
 document.querySelectorAll('.version-tag-top').forEach(el => el.textContent = APP_VERSION);
 
@@ -1246,6 +1249,29 @@ const SUPABASE_URL = "https://dwrefskkbntdrfzedjyg.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_POMRje_CHGZ9bfZJOn5yWw_swwws4px";
 
 const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+/* v124 — modo "ver conta do usuário" (só Criador, somente leitura) */
+let viewAs = null; // { id, nome, email, profile }
+function uidDados(){ return viewAs ? viewAs.id : currentUser.id; }
+function cadeiaBloqueada(){
+  const r = { data: null, error: { message: 'Modo visualização: somente leitura.' } };
+  const p = new Proxy(function(){}, { get: (_, k) => k === 'then' ? (res, rej) => Promise.resolve(r).then(res, rej) : p, apply: () => p });
+  return p;
+}
+(function(){
+  const fromOriginal = supabaseClient.from.bind(supabaseClient);
+  const tabelasUsuario = ['miners', 'racks', 'anotacoes'];
+  const escritas = ['insert', 'update', 'delete', 'upsert'];
+  supabaseClient.from = function(tabela){
+    const b = fromOriginal(tabela);
+    if (!viewAs || !tabelasUsuario.includes(tabela)) return b;
+    return new Proxy(b, { get(alvo, prop){
+      if (escritas.includes(prop)) return () => { showToast('Modo visualização: somente leitura.'); return cadeiaBloqueada(); };
+      const v = alvo[prop];
+      return typeof v === 'function' ? v.bind(alvo) : v;
+    }});
+  };
+})();
 
 let currentUser = null;
 let currentProfile = null;
@@ -2217,6 +2243,8 @@ function renderUsuarios(){
           <input type="checkbox" id="usr-liberado-${p.id}" ${p.liberado ? 'checked' : ''}> Acesso liberado
         </label>
         <button type="button" class="btn btn-primary btn-sm" style="margin-top:10px;" onclick="salvarUsuario('${p.id}')">Salvar</button>
+        ${p.id !== currentUser?.id ? `
+        <button type="button" class="btn btn-ghost btn-sm" style="margin-top:10px;" onclick="entrarComoUsuario('${p.id}')">👁 Ver conta deste usuário (somente leitura)</button>` : ''}
         ${p.tipo !== 'C' ? `
         <div class="field" style="margin-top:14px;">
           <label>Conceder dias de acesso free</label>
@@ -2278,6 +2306,29 @@ async function salvarUsuario(id){
     atualizarPlanoPill(currentProfile, tipo === 'C');
   }
   await loadUsuarios();
+}
+
+/* ---------------- v124: ver a conta de um usuário (Criador, somente leitura) ---------------- */
+async function entrarComoUsuario(id){
+  if (currentProfile?.tipo !== 'C') return;
+  const alvo = allProfiles.find(x => x.id === id);
+  if (!alvo) return;
+  viewAs = { id, nome: alvo.nome || alvo.email || '—', email: alvo.email || '', profile: alvo };
+  const banner = document.getElementById('view-as-banner');
+  document.getElementById('view-as-texto').textContent = `👁 Visualizando a conta de ${viewAs.nome}${viewAs.email ? ' (' + viewAs.email + ')' : ''} — somente leitura`;
+  banner.style.display = 'flex';
+  await Promise.all([loadMiners(), loadRacks(), loadAnotacoes()]);
+  switchScreen('miners');
+  showToast('Visualizando a conta de ' + viewAs.nome + '.');
+}
+
+async function sairDaVisualizacao(){
+  if (!viewAs) return;
+  viewAs = null;
+  document.getElementById('view-as-banner').style.display = 'none';
+  await Promise.all([loadMiners(), loadRacks(), loadAnotacoes()]);
+  switchScreen('perfil');
+  showToast('De volta à sua conta.');
 }
 
 /* ---------------- v121: senha e dias free ---------------- */
@@ -2614,7 +2665,7 @@ async function excluirContato(id){
 /* ---------------- Anotações (individuais por usuário) ---------------- */
 async function loadAnotacoes(){
   const { data, error } = await supabaseClient
-    .from('anotacoes').select('conteudo').eq('user_id', currentUser.id).maybeSingle();
+    .from('anotacoes').select('conteudo').eq('user_id', uidDados()).maybeSingle();
   const campo = document.getElementById('anotacoes-texto');
   if (campo) campo.value = (!error && data) ? (data.conteudo || '') : '';
 }
@@ -2772,6 +2823,8 @@ function atualizarPlanoPill(profile, isCreator){
 
 /* ---------------- Logout ---------------- */
 async function handleLogout(){
+  viewAs = null;
+  const bn = document.getElementById('view-as-banner'); if (bn) bn.style.display = 'none';
   await supabaseClient.auth.signOut();
   currentUser = null; currentProfile = null; myMiners = [];
   atualizarUsuarioTopo();
@@ -3402,7 +3455,7 @@ function resolverMeuMiner(m){
 
 async function loadMiners(){
   const { data, error } = await supabaseClient
-    .from('miners').select('*').eq('user_id', currentUser.id).order('created_at', { ascending: true });
+    .from('miners').select('*').eq('user_id', uidDados()).order('created_at', { ascending: true });
   myMiners = (data || []).map(resolverMeuMiner);
   renderMiners();
 }
@@ -3775,7 +3828,7 @@ function resolverMeuRack(r){
 
 async function loadRacks(){
   const { data, error } = await supabaseClient
-    .from('racks').select('*').eq('user_id', currentUser.id).order('created_at', { ascending: true });
+    .from('racks').select('*').eq('user_id', uidDados()).order('created_at', { ascending: true });
   myRacks = (data || []).map(resolverMeuRack);
   renderRacks();
 }
@@ -5757,7 +5810,7 @@ async function buscarValoresPagosMiners(){
   myMiners.forEach(m => mapa.set(String(m.id), { valor: m.valor, moeda: m.moeda }));
   try {
     const { data, error } = await supabaseClient
-      .from('miners').select('id, valor, moeda').eq('user_id', currentUser.id);
+      .from('miners').select('id, valor, moeda').eq('user_id', uidDados());
     if (!error && data) data.forEach(r => mapa.set(String(r.id), { valor: r.valor, moeda: r.moeda }));
   } catch (e) { /* mantém os valores já carregados em myMiners */ }
   return mapa;
@@ -5861,7 +5914,7 @@ function exportarRacksTxt(){
     if (bonusDiff !== 0) return bonusDiff;
     return (Number(b.slots) || 4) - (Number(a.slots) || 4);
   });
-  const respeitarNomeUnico = currentProfile?.separar_mesmo_nome_racks !== false;
+  const respeitarNomeUnico = (viewAs ? viewAs.profile : currentProfile)?.separar_mesmo_nome_racks !== false;
 
   const linhas = [];
   linhas.push(`=== MEUS RACKS — LaliCoin ${APP_VERSION} — exportado em ${carimboDataHora()} ===`);
