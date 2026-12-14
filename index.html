@@ -1221,7 +1221,7 @@
 /* =========================================================
    VERSÃO DO APP — aumente esse número a cada atualização
    ========================================================= */
-const APP_VERSION = 'v121';
+const APP_VERSION = 'v122';
 document.querySelectorAll('.version-tag').forEach(el => el.textContent = 'LaliCoin ' + APP_VERSION);
 document.querySelectorAll('.version-tag-top').forEach(el => el.textContent = APP_VERSION);
 
@@ -2009,9 +2009,22 @@ function renderTrialGratis(){
   const diasTxt = dias === 1 ? '1 dia' : `${dias} dias`;
   const jaUsouTrial = !!currentProfile?.trial_fim;
 
+  const jaSolicitou = !!currentProfile?.solicitacao_free_em && currentProfile?.liberado !== true;
   box.innerHTML = jaUsouTrial ? `
     <div class="card">
-      <p class="hint" style="margin-top:0;">Seu período de teste grátis já foi utilizado. Escolha um dos planos abaixo para continuar.</p>
+      <p class="hint" style="margin-top:0; text-align:left;">Seu período de teste grátis já foi utilizado. Escolha um dos planos abaixo para continuar${jaSolicitou ? '.' : ' ou peça mais dias grátis ao Criador.'}</p>
+    </div>
+    <div class="card">
+      <div class="section-title">Solicitar mais dias grátis</div>
+      ${jaSolicitou ? `
+        <p class="hint" style="text-align:left; margin-top:0;">
+          Solicitação enviada em ${new Date(currentProfile.solicitacao_free_em).toLocaleString('pt-BR')}. Aguardando resposta do Criador.
+        </p>` : `
+        <div class="field">
+          <label>Por que você precisa de mais dias? (obrigatório)</label>
+          <textarea id="solicitacao-free-motivo" class="textarea-campo" rows="4" maxlength="500" placeholder="Explique o motivo do pedido..."></textarea>
+        </div>
+        <button type="button" class="btn btn-primary" id="solicitacao-free-btn" onclick="enviarSolicitacaoFree()">Solicitar mais dias free</button>`}
     </div>
   ` : `
     <div class="card">
@@ -2058,19 +2071,40 @@ async function ativarTrialGratis(){
   await onAuthReady(currentUser);
 }
 
+// v122: usuário com free vencido pede mais dias ao Criador (motivo obrigatório)
+async function enviarSolicitacaoFree(){
+  if (!currentUser) return;
+  const motivo = (document.getElementById('solicitacao-free-motivo')?.value || '').trim();
+  if (motivo.length < 5){ showToast('Explique o motivo do pedido (obrigatório).'); return; }
+  const btn = document.getElementById('solicitacao-free-btn');
+  if (btn) btn.disabled = true;
+  const solicitacao_free_em = new Date().toISOString();
+  const { error } = await supabaseClient.from('profiles')
+    .update({ solicitacao_free_em, solicitacao_free_motivo: motivo }).eq('id', currentUser.id);
+  if (error){
+    showToast('Não foi possível enviar agora: ' + error.message);
+    if (btn) btn.disabled = false;
+    return;
+  }
+  currentProfile = { ...currentProfile, solicitacao_free_em, solicitacao_free_motivo: motivo };
+  renderTrialGratis();
+  showToast('Pedido enviado! O Criador vai analisar.');
+}
+
 /* ---------------- Usuários (painel do Criador) ---------------- */
 async function loadUsuarios(){
   const { data, error } = await supabaseClient.from('profiles').select('*').order('nome', { ascending: true });
   allProfiles = (data || []).slice().sort((a, b) => {
     // quem avisou pagamento e ainda não foi liberado sobe pro topo (aviso mais recente primeiro)
-    const avisoA = a.aviso_pagamento_em && a.liberado !== true ? new Date(a.aviso_pagamento_em).getTime() : 0;
-    const avisoB = b.aviso_pagamento_em && b.liberado !== true ? new Date(b.aviso_pagamento_em).getTime() : 0;
+    const pedidoA = a.liberado !== true ? Math.max(a.aviso_pagamento_em ? new Date(a.aviso_pagamento_em).getTime() : 0, a.solicitacao_free_em ? new Date(a.solicitacao_free_em).getTime() : 0) : 0;
+    const pedidoB = b.liberado !== true ? Math.max(b.aviso_pagamento_em ? new Date(b.aviso_pagamento_em).getTime() : 0, b.solicitacao_free_em ? new Date(b.solicitacao_free_em).getTime() : 0) : 0;
+    const avisoA = pedidoA, avisoB = pedidoB;
     if (avisoA !== avisoB) return avisoB - avisoA;
     return (a.nome || '').localeCompare(b.nome || '');
   });
 
   const pendentes = allProfiles.filter(p => p.tipo !== 'C' && p.liberado !== true);
-  const avisosPagamento = allProfiles.filter(p => p.aviso_pagamento_em && p.liberado !== true).length;
+  const avisosPagamento = allProfiles.filter(p => (p.aviso_pagamento_em || p.solicitacao_free_em) && p.liberado !== true).length;
   const badge = document.getElementById('badge-usuarios');
   const totalBadge = pendentes.length + avisosPagamento;
   if (totalBadge){
@@ -2106,6 +2140,12 @@ function renderUsuarios(){
         💰 Avisou pagamento do plano <b>${escapeHtml(nomesPlano[p.aviso_pagamento_plano] || p.aviso_pagamento_plano || '—')}</b>
         em ${new Date(p.aviso_pagamento_em).toLocaleString('pt-BR')} — confira o extrato Pix antes de liberar.
       </div>` : '';
+    const pedidoFree = p.solicitacao_free_em && p.liberado !== true ? `
+      <div class="aviso-pagamento-banner">
+        🎁 Pediu mais dias free em ${new Date(p.solicitacao_free_em).toLocaleString('pt-BR')}.<br>
+        <b>Motivo:</b> ${escapeHtml(p.solicitacao_free_motivo || '—')}<br>
+        Use "Conceder" abaixo para aprovar.
+      </div>` : '';
     return `
       <div class="usuario-row">
         <div class="top">
@@ -2116,6 +2156,7 @@ function renderUsuarios(){
           <span class="status-pill ${pendente ? 'pendente' : 'liberado'}">${pendente ? 'Pendente' : 'Liberado'}</span>
         </div>
         ${avisoInfo}
+        ${pedidoFree}
         ${trialInfo}
         <div class="field">
           <label>Nome</label>
@@ -2185,6 +2226,8 @@ async function salvarUsuario(id){
   if (liberado){
     payload.aviso_pagamento_em = null;
     payload.aviso_pagamento_plano = null;
+    payload.solicitacao_free_em = null;
+    payload.solicitacao_free_motivo = null;
     // liberação manual do Criador mantendo o plano Free: se sobrar um trial_fim vencido
     // (do teste grátis automático que esse usuário já usou), a checagem de trial vencido
     // desfaz essa liberação sozinha no próximo login/refresh. Limpa o trial_fim aqui pra
@@ -2249,7 +2292,7 @@ async function concederDiasFree(id){
   const atual = alvo.trial_fim ? new Date(alvo.trial_fim).getTime() : 0;
   const base = Math.max(Date.now(), atual);
   const trial_fim = new Date(base + dias * 86400000).toISOString();
-  const payload = { plano: 'free', liberado: true, trial_fim, aviso_pagamento_em: null, aviso_pagamento_plano: null };
+  const payload = { plano: 'free', liberado: true, trial_fim, aviso_pagamento_em: null, aviso_pagamento_plano: null, solicitacao_free_em: null, solicitacao_free_motivo: null };
   const { error } = await supabaseClient.from('profiles').update(payload).eq('id', id);
   if (error){ showToast('Erro ao conceder dias: ' + error.message); return; }
   showToast(`+${dias} ${dias === 1 ? 'dia' : 'dias'} free concedidos até ${new Date(trial_fim).toLocaleDateString('pt-BR')}.`);
