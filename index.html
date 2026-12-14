@@ -373,7 +373,20 @@
     padding:10px; font-family:'JetBrains Mono'; font-size:11px; color:var(--text);
     word-break:break-all; margin-bottom:10px; text-align:left;
   }
-  .usuario-row{padding:14px 0; border-bottom:1px solid var(--border);}
+  .usuario-row{padding:0; border-bottom:1px solid var(--border);}
+  .usuario-grid{display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) auto; gap:10px; align-items:center; padding:12px 8px; cursor:pointer; border-radius:8px;}
+  .usuario-grid:hover{background:rgba(128,128,128,.08);}
+  .usuario-grid.cabecalho{cursor:default; font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; padding:6px 8px; border-bottom:1px solid var(--border); border-radius:0;}
+  .usuario-grid.cabecalho:hover{background:none;}
+  .usuario-grid .cel{font-size:13px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
+  .usuario-grid .cel.venceu{color:#e5484d;}
+  .usuario-row.aberto > .usuario-grid{background:rgba(128,128,128,.08);}
+  .usuario-detalhe{padding:12px 8px 16px;}
+  @media (max-width:560px){
+    .usuario-grid{grid-template-columns:minmax(0,1fr) auto;}
+    .usuario-grid.cabecalho{display:none;}
+    .usuario-grid .cel-plano, .usuario-grid .cel-exp{grid-column:1 / -1; font-size:12px; color:var(--muted);}
+  }
   .usuario-row:last-child{border-bottom:none;}
   .usuario-row .top{display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:10px;}
   .usuario-row .nome{font-weight:600; font-size:14px;}
@@ -1221,7 +1234,7 @@
 /* =========================================================
    VERSÃO DO APP — aumente esse número a cada atualização
    ========================================================= */
-const APP_VERSION = 'v122';
+const APP_VERSION = 'v123';
 document.querySelectorAll('.version-tag').forEach(el => el.textContent = 'LaliCoin ' + APP_VERSION);
 document.querySelectorAll('.version-tag-top').forEach(el => el.textContent = APP_VERSION);
 
@@ -2118,6 +2131,13 @@ async function loadUsuarios(){
   return pendentes.length;
 }
 
+// v123: lista em grade; clicar numa linha abre/fecha os dados pra alterar (uma aberta por vez)
+let usuarioAbertoId = null;
+function toggleUsuario(id){
+  usuarioAbertoId = usuarioAbertoId === id ? null : id;
+  renderUsuarios();
+}
+
 function renderUsuarios(){
   const list = document.getElementById('usuarios-list');
   if (!list) return;
@@ -2127,13 +2147,20 @@ function renderUsuarios(){
     return;
   }
 
-  list.innerHTML = allProfiles.map(p => {
+  const cabecalho = `<div class="usuario-grid cabecalho"><div>Nome / E-mail</div><div>Plano</div><div>Expira</div><div>Status</div></div>`;
+  list.innerHTML = cabecalho + allProfiles.map(p => {
     const pendente = p.tipo !== 'C' && p.liberado !== true;
     const trialInfo = p.trial_fim ? `
       <p class="hint" style="text-align:left; margin-top:-6px; margin-bottom:12px;">
         Teste grátis ${new Date(p.trial_fim) > new Date() ? 'expira em ' : 'expirou em '}${new Date(p.trial_fim).toLocaleDateString('pt-BR')}
       </p>` : '';
     const nomesPlano = { mensal: 'Mensal', trimestral: 'Trimestral', anual: 'Anual' };
+    const nomesPlanoGrid = { free: 'Free', mensal: 'Mensal', trimestral: 'Trimestral', anual: 'Anual' };
+    const aberto = usuarioAbertoId === p.id;
+    const expirou = !!(p.trial_fim && new Date(p.trial_fim) <= new Date());
+    const expTexto = p.plano === 'free' && p.trial_fim
+      ? (expirou ? 'Expirou ' : 'Expira ') + new Date(p.trial_fim).toLocaleDateString('pt-BR')
+      : '—';
     const avisoPendente = p.aviso_pagamento_em && p.liberado !== true;
     const avisoInfo = avisoPendente ? `
       <div class="aviso-pagamento-banner">
@@ -2147,14 +2174,17 @@ function renderUsuarios(){
         Use "Conceder" abaixo para aprovar.
       </div>` : '';
     return `
-      <div class="usuario-row">
-        <div class="top">
-          <div>
-            <div class="nome">${escapeHtml(p.nome || p.email || '—')}</div>
-            <div class="email">${escapeHtml(p.email || '')}</div>
+      <div class="usuario-row ${aberto ? 'aberto' : ''}">
+        <div class="usuario-grid" onclick="toggleUsuario('${p.id}')">
+          <div class="cel" style="min-width:0;">
+            <div class="nome" style="overflow:hidden; text-overflow:ellipsis;">${escapeHtml(p.nome || p.email || '—')}${(avisoPendente || (p.solicitacao_free_em && p.liberado !== true)) ? ' <span title="Pedido pendente">' + (avisoPendente ? '💰' : '🎁') + '</span>' : ''}</div>
+            <div class="email" style="overflow:hidden; text-overflow:ellipsis;">${escapeHtml(p.email || '')}</div>
           </div>
+          <div class="cel cel-plano">${p.tipo === 'C' ? 'Criador' : (p.plano ? escapeHtml(nomesPlanoGrid[p.plano] || p.plano) : 'Sem plano')}</div>
+          <div class="cel cel-exp ${expirou ? 'venceu' : ''}">${expTexto}</div>
           <span class="status-pill ${pendente ? 'pendente' : 'liberado'}">${pendente ? 'Pendente' : 'Liberado'}</span>
         </div>
+        <div class="usuario-detalhe" style="display:${aberto ? 'block' : 'none'};">
         ${avisoInfo}
         ${pedidoFree}
         ${trialInfo}
@@ -2203,6 +2233,7 @@ function renderUsuarios(){
             <button type="button" class="btn btn-ghost btn-sm" onclick="alternarVisibilidadeSenha('usr-senha-${p.id}', this)">Mostrar</button>
             <button type="button" class="btn btn-primary btn-sm" onclick="alterarSenhaUsuario('${p.id}')">Alterar</button>
           </div>
+        </div>
         </div>
       </div>
     `;
