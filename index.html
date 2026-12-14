@@ -1023,6 +1023,19 @@
           <p class="hint" id="perfil-hint" style="display:none;">Se você trocar o e-mail, pode ser necessário confirmar a mudança pelo link enviado para as caixas de entrada antiga e/ou nova.</p>
         </form>
       </div>
+      <!-- v121: alterar a própria senha (Criador e Usuário) -->
+      <div class="card" id="perfil-senha-card">
+        <div class="section-title">Alterar senha</div>
+        <div class="field">
+          <label>Nova senha</label>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <input type="password" id="perfil-senha-nova" minlength="6" placeholder="mínimo 6 caracteres" autocomplete="new-password">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="alternarVisibilidadeSenha('perfil-senha-nova', this)">Mostrar</button>
+          </div>
+        </div>
+        <button type="button" class="btn btn-primary" onclick="salvarMinhaSenha()">Alterar minha senha</button>
+        <p class="hint" style="text-align:left;">Por segurança a senha atual fica criptografada e não pode ser exibida; aqui você define uma nova.</p>
+      </div>
       <button class="btn btn-ghost" onclick="handleLogout()">Sair da conta</button>
 
       <!-- Só aparece pro Criador: além do próprio perfil, ele também vê e altera o de todos -->
@@ -1208,7 +1221,7 @@
 /* =========================================================
    VERSÃO DO APP — aumente esse número a cada atualização
    ========================================================= */
-const APP_VERSION = 'v120';
+const APP_VERSION = 'v121';
 document.querySelectorAll('.version-tag').forEach(el => el.textContent = 'LaliCoin ' + APP_VERSION);
 document.querySelectorAll('.version-tag-top').forEach(el => el.textContent = APP_VERSION);
 
@@ -2133,6 +2146,23 @@ function renderUsuarios(){
           <input type="checkbox" id="usr-liberado-${p.id}" ${p.liberado ? 'checked' : ''}> Acesso liberado
         </label>
         <button type="button" class="btn btn-primary btn-sm" style="margin-top:10px;" onclick="salvarUsuario('${p.id}')">Salvar</button>
+        ${p.tipo !== 'C' ? `
+        <div class="field" style="margin-top:14px;">
+          <label>Conceder dias de acesso free</label>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <input type="number" id="usr-dias-${p.id}" min="1" max="3650" value="${currentConfig?.dias_trial_free ?? 7}" inputmode="numeric">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="concederDiasFree('${p.id}')">Conceder</button>
+          </div>
+          <p class="hint" style="text-align:left; margin-top:6px;">Soma os dias ao prazo atual (ou a partir de hoje, se já venceu) e libera o acesso no plano Free.</p>
+        </div>` : ''}
+        <div class="field" style="margin-top:14px;">
+          <label>Nova senha deste usuário</label>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <input type="password" id="usr-senha-${p.id}" minlength="6" placeholder="mínimo 6 caracteres" autocomplete="new-password">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="alternarVisibilidadeSenha('usr-senha-${p.id}', this)">Mostrar</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="alterarSenhaUsuario('${p.id}')">Alterar</button>
+          </div>
+        </div>
       </div>
     `;
   }).join('');
@@ -2173,6 +2203,56 @@ async function salvarUsuario(id){
     currentProfile = { ...currentProfile, ...payload };
     atualizarPlanoPill(currentProfile, tipo === 'C');
   }
+  await loadUsuarios();
+}
+
+/* ---------------- v121: senha e dias free ---------------- */
+function alternarVisibilidadeSenha(inputId, btn){
+  const el = document.getElementById(inputId);
+  if (!el) return;
+  const mostrar = el.type === 'password';
+  el.type = mostrar ? 'text' : 'password';
+  if (btn) btn.textContent = mostrar ? 'Ocultar' : 'Mostrar';
+}
+
+// qualquer usuário (inclusive o Criador) altera a PRÓPRIA senha pela autenticação do Supabase
+async function salvarMinhaSenha(){
+  const el = document.getElementById('perfil-senha-nova');
+  const nova = el.value;
+  if (nova.length < 6){ showToast('A senha precisa ter no mínimo 6 caracteres.'); return; }
+  const { error } = await supabaseClient.auth.updateUser({ password: nova });
+  if (error){ showToast('Não foi possível alterar a senha: ' + error.message); return; }
+  el.value = '';
+  showToast('Senha alterada.');
+}
+
+// só o Criador: troca a senha de qualquer usuário via função SQL protegida (criador_alterar_senha)
+async function alterarSenhaUsuario(id){
+  if (currentProfile?.tipo !== 'C') return;
+  const el = document.getElementById(`usr-senha-${id}`);
+  const nova = el.value;
+  if (nova.length < 6){ showToast('A senha precisa ter no mínimo 6 caracteres.'); return; }
+  const { error } = await supabaseClient.rpc('criador_alterar_senha', { alvo: id, nova_senha: nova });
+  if (error){ showToast('Não foi possível alterar a senha: ' + error.message); return; }
+  el.value = '';
+  showToast('Senha do usuário alterada.');
+}
+
+// só o Criador: soma N dias ao teste free do usuário e libera o acesso (plano Free)
+async function concederDiasFree(id){
+  if (currentProfile?.tipo !== 'C') return;
+  const dias = parseInt(document.getElementById(`usr-dias-${id}`).value, 10);
+  if (!dias || dias < 1){ showToast('Informe quantos dias conceder.'); return; }
+  const alvo = allProfiles.find(x => x.id === id);
+  if (!alvo) return;
+  // parte do vencimento atual se ainda estiver valendo; senão, de hoje
+  const atual = alvo.trial_fim ? new Date(alvo.trial_fim).getTime() : 0;
+  const base = Math.max(Date.now(), atual);
+  const trial_fim = new Date(base + dias * 86400000).toISOString();
+  const payload = { plano: 'free', liberado: true, trial_fim, aviso_pagamento_em: null, aviso_pagamento_plano: null };
+  const { error } = await supabaseClient.from('profiles').update(payload).eq('id', id);
+  if (error){ showToast('Erro ao conceder dias: ' + error.message); return; }
+  showToast(`+${dias} ${dias === 1 ? 'dia' : 'dias'} free concedidos até ${new Date(trial_fim).toLocaleDateString('pt-BR')}.`);
   await loadUsuarios();
 }
 
