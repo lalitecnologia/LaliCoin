@@ -1237,7 +1237,7 @@
 /* =========================================================
    VERSÃO DO APP — aumente esse número a cada atualização
    ========================================================= */
-const APP_VERSION = 'v124';
+const APP_VERSION = 'v125';
 document.querySelectorAll('.version-tag').forEach(el => el.textContent = 'LaliCoin ' + APP_VERSION);
 document.querySelectorAll('.version-tag-top').forEach(el => el.textContent = APP_VERSION);
 
@@ -4481,911 +4481,195 @@ function ordenarRacksPorPrioridade(racks){
   });
 }
 
-// "Unidade de prateleira": ou um par de miners de 1 slot, ou um miner de 2 slots sozinho.
-// poder = soma dos poderes; bonus = soma dos bônus dos TIPOS (nome+nível) distintos da unidade —
-// dois miners de mesmo nome e nível no mesmo par contam o bônus uma vez só.
-function criarUnidadePrateleira(membros){
-  const tipos = new Map(); // chave nome+nível -> bônus
-  membros.forEach(m => {
-    const chave = chaveMiner(m.nome, m.nivel);
-    if (!tipos.has(chave)) tipos.set(chave, Number(m.bonus) || 0);
-  });
-  let bonus = 0;
-  tipos.forEach(b => { bonus += b; });
-  const poder = membros.reduce((s, m) => s + poderHsAtual(m), 0);
-  return { membros, poder, bonus, tipos };
-}
-
-const cmpUnidadePorPoder = (a, b) => (b.poder - a.poder) || (b.bonus - a.bonus);
-const cmpUnidadePorBonus = (a, b) => (b.bonus - a.bonus) || (b.poder - a.poder);
-
-// PASSO 02 — tabelas temporárias: todas as combinações de 2 miners de 1 slot, uma ordenada por maior
-// poder obtido e outra por maior bônus obtido
-function montarTabelasDePares(simples){
-  const pares = [];
-  for (let i = 0; i < simples.length; i++){
-    for (let j = i + 1; j < simples.length; j++){
-      pares.push(criarUnidadePrateleira([simples[i], simples[j]]));
-    }
-  }
-  return {
-    tabelaParesPorPoder: [...pares].sort(cmpUnidadePorPoder),
-    tabelaParesPorBonus: [...pares].sort(cmpUnidadePorBonus),
-  };
-}
-
-// PASSOS 03, 04 e 05 — distribui os miners nos racks da sala (já ordenados e limitados a 12).
-// poolMiners: miners ativos que podem entrar no cálculo. Retorna o mesmo formato usado pela tela.
-function distribuirMinersGuloso(racksSala, poolMiners){
-  const duplos = poolMiners.filter(m => slotsDoMiner(m) >= 2);
-  const simples = [...poolMiners.filter(m => slotsDoMiner(m) < 2)].sort(compararMinersPorPoder);
-
-  // PASSO 02
-  const { tabelaParesPorPoder, tabelaParesPorBonus } = montarTabelasDePares(simples);
-
-  // PASSO 03 — os pares se comportam como um miner só (ocupam uma prateleira); junta com os de 2 slots
-  const unidadesDuplos = duplos.map(m => criarUnidadePrateleira([m]));
-  let tabelaPoder = [...tabelaParesPorPoder, ...unidadesDuplos].sort(cmpUnidadePorPoder);
-  let tabelaBonus = [...tabelaParesPorBonus, ...unidadesDuplos].sort(cmpUnidadePorBonus);
-
-  const usados = new Set();      // ids dos miners já alocados definitivamente
-  let tiposNoRack = new Set();   // tipos (nome+nível) já presentes no rack ATUAL (zera a cada rack)
-  let somaPoder = 0;             // soma dos poderes já alocados
-  let somaBonus = 0;             // soma dos bônus da sala (cada tipo conta uma vez POR RACK)
-  let ganhoRacks = 0;            // soma do ganho de Rack Bonus
-
-  const disponivel = u => u.membros.every(m => !usados.has(m.id));
-  // bônus que a unidade realmente acrescenta à sala: só não soma tipo que já está no MESMO rack
-  const bonusNovo = u => {
-    let s = 0;
-    u.tipos.forEach((b, k) => { if (!tiposNoRack.has(k)) s += b; });
-    return s;
-  };
-  // Total Power da sala se esta unidade entrasse agora na prateleira
-  const totalSeColocar = (u, bonusRackPct) =>
-    (somaPoder + u.poder + GAMES_POWER) * (1 + (somaBonus + bonusNovo(u)) / 100)
-    + ganhoRacks + u.poder * bonusRackPct / 100 + TEMPORARY_BOOST;
-
-  // candidato "maior bônus": lê a tabela ordenada por bônus e fica com o que mais bônus NOVO traz
-  // (empate: maior poder). Como o bônus novo nunca passa do bônus da unidade, dá pra parar cedo.
-  const escolherMaiorBonus = () => {
-    let melhor = null;
-    let melhorNovo = -1;
-    for (const u of tabelaBonus){
-      if (u.bonus < melhorNovo - 1e-9) break;
-      const novo = bonusNovo(u);
-      if (novo > melhorNovo + 1e-9 || (Math.abs(novo - melhorNovo) <= 1e-9 && melhor && u.poder > melhor.poder)){
-        melhor = u;
-        melhorNovo = novo;
-      }
-    }
-    return melhor;
-  };
-
-  const estados = racksSala.map(rack => {
-    const capacidade = rack.slots || 4;
-    return { rack, capacidade, slots: new Array(capacidade).fill(null), combo: [], poderTotal: 0, slotsUsados: 0 };
-  });
-
-  let primeiraColocacao = true;
-  for (const est of estados){
-    const bonusRackPct = Number(est.rack.bonus) || 0;
-    if (!escopoSala()) tiposNoRack = new Set(); // modo 'rack': rack novo, mesmo nome e nível voltam a somar o bônus
-    // o catálogo só aceita racks de 6 ou 8 slots; cada prateleira tem 2 slots
-    const numPrateleiras = Math.floor(est.capacidade / 2);
-
-    for (let p = 0; p < numPrateleiras; p++){
-      let escolhida = null;
-      const candPoder = tabelaPoder[0] || null;
-
-      if (candPoder){
-        if (primeiraColocacao){
-          // PASSO 03 — o de maior poder entra no primeiro rack, sem olhar o bônus
-          escolhida = candPoder;
-        } else {
-          // PASSO 04 — maior poder x maior bônus: vence quem deixa a sala com o maior Total Power
-          const candBonus = escolherMaiorBonus();
-          if (candBonus && candBonus !== candPoder
-              && totalSeColocar(candBonus, bonusRackPct) > totalSeColocar(candPoder, bonusRackPct) + 1e-9){
-            escolhida = candBonus;
-          } else {
-            escolhida = candPoder;
-          }
-        }
-      } else {
-        // acabaram os pares/miners de 2 slots: se sobrou um miner de 1 slot sozinho, ele ocupa meia prateleira
-        const sobra = simples.find(m => !usados.has(m.id));
-        if (!sobra) break;
-        escolhida = criarUnidadePrateleira([sobra]);
-      }
-
-      // coloca definitivo na prateleira
-      const pos = p * 2;
-      const ms = escolhida.membros;
-      if (ms.length === 2){
-        est.slots[pos] = ms[0];
-        est.slots[pos + 1] = ms[1];
-      } else if (slotsDoMiner(ms[0]) >= 2){
-        est.slots[pos] = ms[0];
-        est.slots[pos + 1] = ms[0];
-      } else {
-        est.slots[pos] = ms[0];
-      }
-      est.combo.push(...ms);
-      est.poderTotal += escolhida.poder;
-      est.slotsUsados += Math.min(2, ms.reduce((s, m) => s + slotsDoMiner(m), 0));
-
-      // atualiza a sala e retira o(s) miner(s) de todas as listas
-      ms.forEach(m => usados.add(m.id));
-      escolhida.tipos.forEach((b, k) => {
-        if (!tiposNoRack.has(k)){ tiposNoRack.add(k); somaBonus += b; }
-      });
-      somaPoder += escolhida.poder;
-      ganhoRacks += escolhida.poder * bonusRackPct / 100;
-      tabelaPoder = tabelaPoder.filter(disponivel);
-      tabelaBonus = tabelaBonus.filter(disponivel);
-      primeiraColocacao = false;
-    }
-  }
-
-  const porRack = estados.map(est => {
-    if (!est.combo.length) return { rack: est.rack, insuficiente: true };
-    const bonusRack = Number(est.rack.bonus) || 0;
-    const ganhoRack = est.poderTotal * bonusRack / 100;
-    return {
-      rack: est.rack,
-      resultado: {
-        combo: est.combo,
-        slots: est.slots,
-        poderTotal: est.poderTotal,
-        bonusRack,
-        ganhoRack,
-        poderRack: est.poderTotal + ganhoRack,
-        unidadeRef: unidadeReferencia(est.combo),
-        slotsUsados: est.slotsUsados,
-      },
-    };
-  });
-
-  return {
-    porRack,
-    poderBase: somaPoder,
-    ganhoRacks,
-    colBonus: somaBonus,
-    poolRestante: poolMiners.filter(m => !usados.has(m.id)),
-  };
-}
-
-/* ---------------- Refinamento (v89) ----------------
-   O método dos passos 01 a 05 (distribuirMinersGuloso) monta a primeira sala. Como ele decide prateleira
-   por prateleira com o poder e o bônus "do momento", este refinamento confere o resultado com o
-   Total Power real da sala inteira:
-   6) REAVALIAÇÃO: estima o poder (P) e o bônus (B) FINAIS da sala e monta tudo de novo dando a cada
-      prateleira o valor  poder x (1 + B + bônus do rack) + P x bônus novo  — assim o bônus vale mais
-      quando a sala tem muito poder. Repete com o P e o B do novo resultado (até 8 vezes) e fica com a
-      sala de maior Total Power.
-   7) TROCAS: com o Total Power real como juiz, tenta trocar um miner colocado por um que sobrou, trocar
-      miners e prateleiras inteiras entre racks, e trocar par de 1 slot por miner de 2 slots (e vice-versa).
-      Aceita toda troca que aumenta o total e repete até nenhuma melhorar (ou até o tempo limite).
-   v94: nova jogada (f), o CICLO DE 3 — um miner que sobrou entra no lugar de A, A vai pro lugar de B e B sai.
-   Antes, ao cadastrar um miner novo o total podia CAIR (a busca ficava presa num arranjo pior do que o
-   que já existia sem ele, principalmente por causa de miners repetidos que não podem ficar no mesmo rack).
-   Testado: cadastrar qualquer miner a mais nunca reduz o Total Power. */
-const TEMPO_MAX_REFINO_MS = 4000; // tempo total das trocas, dividido entre os pontos de partida
-const EPS_REL = 1e-12;
-const TEMPO_MAX_EXATO_MS = 30000; // limite da busca exata (v97: 8 s; v104: 30 s)
-
-function classeSlots(m){ return slotsDoMiner(m) >= 2 ? 2 : 1; }
-
-// poder, bônus (cada tipo uma vez no rack) e ganho de Rack Bonus de um rack, dado o conteúdo das prateleiras
-function estatisticasPrateleiras(prateleiras, pct, poder){
-  let p = 0, b = 0;
-  const tipos = new Set();
-  for (const sh of prateleiras){
-    for (const m of sh){
-      p += poder(m);
-      const k = chaveMiner(m.nome, m.nivel);
-      if (!tipos.has(k)){ tipos.add(k); b += Number(m.bonus) || 0; }
-    }
-  }
-  return { p, b, g: p * pct / 100 };
-}
-
+/* ---------------- Distribuição (v125) ----------------
+   Total Power = P x (1 + B/100) + G
+     P = soma do poder dos miners colocados
+     B = soma do bônus de cada TIPO (nome+nível) colocado, contado uma vez só na sala
+     G = soma, por rack, do poder do rack x bônus do rack
+   1) ESCOLHA de quem entra: programação dinâmica por slots usados e bônus acumulado, sobre TODOS os tipos
+      de miner (funciona com qualquer quantidade cadastrada, sem limite de tempo estourando no meio).
+   2) POSIÇÃO: miners de 1 slot formam prateleiras de 2 (os mais fortes juntos) e as prateleiras mais
+      fortes vão SEMPRE para os racks de maior bônus.
+   3) CONFERÊNCIA: testa todas as trocas de quem entrou por quem sobrou, com o Total Power real. */
 function totalPowerDe(P, B, G){
   return (P + GAMES_POWER) * (1 + B / 100) + G + TEMPORARY_BOOST;
 }
 
-function somasDoLayout(layout, poder){
-  let P = 0, B = 0, G = 0;
-  const tiposSala = new Set();
-  layout.forEach(rk => {
-    const e = estatisticasPrateleiras(rk.shelves, rk.pct, poder);
-    P += e.p; G += e.g;
-    if (!escopoSala()){ B += e.b; return; }
-    rk.shelves.forEach(sh => sh.forEach(m => {
-      const k = chaveMiner(m.nome, m.nivel);
-      if (!tiposSala.has(k)){ tiposSala.add(k); B += Number(m.bonus) || 0; }
-    }));
-  });
-  return { P, B, G, total: totalPowerDe(P, B, G) };
-}
+// Arranja um conjunto de miners nos racks (já em ordem de bônus) e calcula o Total Power.
+// Devolve null se o conjunto não couber.
+function arranjarNosRacks(racksSala, escolhidos, poder){
+  const duplos = [], simples = [], tipos = new Map();
+  let P = 0;
+  for (const m of escolhidos){
+    (slotsDoMiner(m) >= 2 ? duplos : simples).push(m);
+    P += poder(m);
+    tipos.set(chaveMiner(m.nome, m.nivel), Number(m.bonus) || 0);
+  }
+  simples.sort((a, b) => poder(b) - poder(a));
+  const prateleiras = duplos.map(m => ({ membros: [m], pw: poder(m) }));
+  for (let i = 0; i < simples.length; i += 2){
+    const membros = simples.slice(i, i + 2);
+    prateleiras.push({ membros, pw: membros.reduce((s, m) => s + poder(m), 0) });
+  }
+  prateleiras.sort((a, b) => b.pw - a.pw);
 
-// converte o resultado do método inicial (slots por rack) em prateleiras: cada prateleira é uma lista
-// com 1 miner (de 2 slots, ou 1 slot sozinho) ou 2 miners de 1 slot
-function layoutDeResultado(porRack){
-  return porRack.map(item => {
-    const rack = item.rack;
-    const shelves = [];
-    if (item.resultado){
-      const slots = item.resultado.slots;
-      for (let i = 0; i < slots.length; i += 2){
-        const a = slots[i], b = slots[i + 1];
-        if (a && b && a === b) shelves.push([a]);
-        else {
-          const sh = [a, b].filter(Boolean);
-          if (sh.length) shelves.push(sh);
-        }
-      }
-    }
-    return { rack, pct: Number(rack.bonus) || 0, shelves };
-  });
-}
-
-// PASSO 6 — monta a sala de novo avaliando cada opção de prateleira com o P e o B finais estimados
-function reconstruirComEstimativa(racksSala, unidades, simples, P, B){
-  const usados = new Set();
-  let restantes = unidades;
   const layout = racksSala.map(rack => ({ rack, pct: Number(rack.bonus) || 0, shelves: [] }));
-  const tiposSala = new Set();
+  let pos = 0, G = 0;
   for (const rk of layout){
-    const numPrat = Math.floor((rk.rack.slots || 4) / 2);
-    const tiposRack = escopoSala() ? tiposSala : new Set();
-    for (let p = 0; p < numPrat; p++){
-      let melhor = null;
-      let melhorValor = -Infinity;
-      for (const u of restantes){
-        let novo = 0;
-        u.tipos.forEach((b, k) => { if (!tiposRack.has(k)) novo += b; });
-        const valor = u.poder * (1 + B / 100 + rk.pct / 100) + (P + GAMES_POWER) * novo / 100;
-        if (valor > melhorValor || (valor === melhorValor && melhor && u.poder > melhor.poder)){
-          melhor = u;
-          melhorValor = valor;
-        }
-      }
-      if (!melhor){
-        const s = simples.find(m => !usados.has(m.id));
-        if (!s) break; // acabaram os miners
-        melhor = criarUnidadePrateleira([s]);
-      }
-      rk.shelves.push(melhor.membros);
-      melhor.membros.forEach(m => usados.add(m.id));
-      melhor.tipos.forEach((b, k) => tiposRack.add(k));
-      restantes = restantes.filter(u => u.membros.every(m => !usados.has(m.id)));
+    const n = Math.floor((rk.rack.slots || 4) / 2);
+    while (rk.shelves.length < n && pos < prateleiras.length){
+      G += prateleiras[pos].pw * rk.pct / 100;
+      rk.shelves.push(prateleiras[pos++].membros);
     }
   }
-  return layout;
+  if (pos < prateleiras.length) return null;
+  let B = 0;
+  tipos.forEach(b => { B += b; });
+  return { layout, P, B, G, total: totalPowerDe(P, B, G) };
 }
 
-// Monta as prateleiras novas de cada rack afetado quando vários miners mudam de posição de uma vez
-// (usado pelo ciclo de 3 do passo 7). mods: [{ i, s, k, novo }]
-function alteracoesPorPosicao(layout, mods){
-  const porRack = new Map();
-  mods.forEach(md => {
-    if (!porRack.has(md.i)) porRack.set(md.i, layout[md.i].shelves.map(sh => sh.slice()));
-    porRack.get(md.i)[md.s][md.k] = md.novo;
-  });
-  return [...porRack.entries()].map(([i, shelves]) => ({ i, shelves }));
-}
-
-// PASSO 7 — melhoria local por trocas, sempre conferindo o Total Power real da sala
-function melhorarPorTrocas(layout, pool, poder, limiteMs){
-  const inicio = Date.now();
-  const usados = new Set();
-  layout.forEach(rk => rk.shelves.forEach(sh => sh.forEach(m => usados.add(m.id))));
-  let livres = pool.filter(m => !usados.has(m.id));
-  const st = layout.map(rk => estatisticasPrateleiras(rk.shelves, rk.pct, poder));
-  let P = 0, B = 0, G = 0;
-
-  // modo 'sala' (v95): o bônus de cada tipo conta uma vez só na sala inteira. Guarda quantas cópias de cada
-  // tipo estão nos racks; o bônus da sala é a soma dos tipos com pelo menos 1 cópia.
-  const sala = escopoSala();
-  const contagem = new Map();
-  const bonusDoTipo = new Map();
-  pool.forEach(m => bonusDoTipo.set(chaveMiner(m.nome, m.nivel), Number(m.bonus) || 0));
-  const somaTipos = () => { let b = 0; contagem.forEach((n, k) => { if (n > 0) b += bonusDoTipo.get(k) || 0; }); return b; };
-  const refazContagem = () => {
-    contagem.clear();
-    layout.forEach(rk => rk.shelves.forEach(sh => sh.forEach(m => {
+// Ponto de partida rápido: valoriza cada miner pelo poder e pelo bônus que acrescenta, e repete
+function partidaRapida(racksSala, pool, poder, capacidade){
+  let P = pool.reduce((s, m) => s + poder(m), 0), B = 0, melhor = null;
+  for (let it = 0; it < 12; it++){
+    const vistos = new Set();
+    const ordem = [...pool].sort((a, b) => poder(b) - poder(a)).map(m => {
       const k = chaveMiner(m.nome, m.nivel);
-      contagem.set(k, (contagem.get(k) || 0) + 1);
-    })));
-  };
-  // variação do bônus da sala se os racks afetados passarem do conteúdo atual para o das alternativas
-  const deltaBonusSala = alts => {
-    const d = new Map();
-    alts.forEach(a => {
-      layout[a.i].shelves.forEach(sh => sh.forEach(m => { const k = chaveMiner(m.nome, m.nivel); d.set(k, (d.get(k) || 0) - 1); }));
-      a.shelves.forEach(sh => sh.forEach(m => { const k = chaveMiner(m.nome, m.nivel); d.set(k, (d.get(k) || 0) + 1); }));
-    });
-    let delta = 0;
-    d.forEach((v, k) => {
-      if (!v) return;
-      const antes = contagem.get(k) || 0;
-      const depois = antes + v;
-      const b = bonusDoTipo.get(k) || 0;
-      if (antes > 0 && depois <= 0) delta -= b;
-      else if (antes <= 0 && depois > 0) delta += b;
-    });
-    return delta;
-  };
-
-  const recalcular = () => {
-    P = 0; B = 0; G = 0;
-    st.forEach(e => { P += e.p; B += e.b; G += e.g; });
-    if (sala){ refazContagem(); B = somaTipos(); }
-  };
-  recalcular();
-
-  const avaliar = alts => {
-    let nP = P, nB = B, nG = G;
-    const novos = alts.map(a => {
-      const n = estatisticasPrateleiras(a.shelves, layout[a.i].pct, poder);
-      nP += n.p - st[a.i].p; nG += n.g - st[a.i].g;
-      if (!sala) nB += n.b - st[a.i].b;
-      return n;
-    });
-    if (sala) nB = B + deltaBonusSala(alts);
-    return { total: totalPowerDe(nP, nB, nG), nP, nB, nG, novos };
-  };
-  const aplicar = (alts, r) => {
-    if (sala){
-      alts.forEach(a => {
-        layout[a.i].shelves.forEach(sh => sh.forEach(m => { const k = chaveMiner(m.nome, m.nivel); contagem.set(k, (contagem.get(k) || 0) - 1); }));
-        a.shelves.forEach(sh => sh.forEach(m => { const k = chaveMiner(m.nome, m.nivel); contagem.set(k, (contagem.get(k) || 0) + 1); }));
-      });
+      const novo = vistos.has(k) ? 0 : (Number(m.bonus) || 0);
+      vistos.add(k);
+      return { m, v: (poder(m) * (1 + B / 100) + P * novo / 100) / slotsDoMiner(m) };
+    }).sort((a, b) => b.v - a.v);
+    const escolhidos = [];
+    let usados = 0;
+    for (const { m } of ordem){
+      const s = slotsDoMiner(m) >= 2 ? 2 : 1;
+      if (usados + s <= capacidade){ escolhidos.push(m); usados += s; }
     }
-    alts.forEach((a, j) => { layout[a.i].shelves = a.shelves; st[a.i] = r.novos[j]; });
-    P = r.nP; B = r.nB; G = r.nG;
-  };
-  const melhora = r => r.total > totalPowerDe(P, B, G) * (1 + EPS_REL);
-  const acabouTempo = () => Date.now() - inicio > limiteMs;
-  const trocaNaPrateleira = (i, s, novaPrateleira) =>
-    layout[i].shelves.map((sh, si) => si === s ? novaPrateleira : sh);
-
-  let mudou = true;
-  let rodadas = 0;
-  while (mudou && rodadas++ < 60 && !acabouTempo()){
-    mudou = false;
-    recalcular();
-
-    // (a) troca um miner colocado por um que sobrou (mesmo tamanho de slot)
-    for (let i = 0; i < layout.length && !acabouTempo(); i++){
-      for (let s = 0; s < layout[i].shelves.length; s++){
-        for (let k = 0; k < layout[i].shelves[s].length; k++){
-          const m = layout[i].shelves[s][k];
-          const cls = classeSlots(m);
-          for (let f = 0; f < livres.length; f++){
-            const u = livres[f];
-            if (classeSlots(u) !== cls) continue;
-            const nova = layout[i].shelves[s].map((x, xi) => xi === k ? u : x);
-            const alts = [{ i, shelves: trocaNaPrateleira(i, s, nova) }];
-            const r = avaliar(alts);
-            if (melhora(r)){ aplicar(alts, r); livres[f] = m; mudou = true; break; }
-          }
-        }
-      }
-    }
-
-    // (f) CICLO DE 3 (v94): um miner que sobrou entra no lugar de A, A vai pro lugar de B e B sai (vira sobra).
-    //     Sozinhas, as trocas simples não enxergam esse caminho quando A e B de mesmo tipo ficariam no mesmo
-    //     rack no meio do caminho (o bônus repetido não conta) — foi o que fez o total CAIR ao cadastrar
-    //     um miner novo, porque a busca ficava presa num arranjo pior do que o que já existia sem ele.
-    {
-      const posicoes = [];
-      layout.forEach((rk, i) => rk.shelves.forEach((sh, s) => sh.forEach((m, k) => posicoes.push({ i, s, k, m }))));
-      for (let f = 0; f < livres.length && !acabouTempo(); f++){
-        const u = livres[f];
-        const cls = classeSlots(u);
-        let achou = false;
-        for (let a = 0; a < posicoes.length && !achou; a++){
-          const A = posicoes[a];
-          if (classeSlots(A.m) !== cls) continue;
-          for (let b = 0; b < posicoes.length && !achou; b++){
-            if (b === a) continue;
-            const Bp = posicoes[b];
-            if (classeSlots(Bp.m) !== cls) continue;
-            const alts = alteracoesPorPosicao(layout, [
-              { i: A.i, s: A.s, k: A.k, novo: u },       // sobra -> lugar de A
-              { i: Bp.i, s: Bp.s, k: Bp.k, novo: A.m },  // A -> lugar de B
-            ]);
-            const r = avaliar(alts);
-            if (melhora(r)){
-              aplicar(alts, r);
-              livres[f] = Bp.m;   // B sai e vira sobra
-              mudou = true;
-              achou = true;
-            }
-          }
-        }
-        if (achou){ // posições mudaram: remonta a lista antes de seguir
-          posicoes.length = 0;
-          layout.forEach((rk, i) => rk.shelves.forEach((sh, s) => sh.forEach((m, k) => posicoes.push({ i, s, k, m }))));
-        }
-      }
-    }
-
-    // (b) troca dois miners de mesmo tamanho de slot entre racks diferentes
-    for (let i = 0; i < layout.length && !acabouTempo(); i++){
-      for (let j = i + 1; j < layout.length; j++){
-        for (let s1 = 0; s1 < layout[i].shelves.length; s1++){
-          for (let k1 = 0; k1 < layout[i].shelves[s1].length; k1++){
-            for (let s2 = 0; s2 < layout[j].shelves.length; s2++){
-              for (let k2 = 0; k2 < layout[j].shelves[s2].length; k2++){
-                const a = layout[i].shelves[s1][k1];
-                const b = layout[j].shelves[s2][k2];
-                if (classeSlots(a) !== classeSlots(b)) continue;
-                const alts = [
-                  { i, shelves: trocaNaPrateleira(i, s1, layout[i].shelves[s1].map((x, xi) => xi === k1 ? b : x)) },
-                  { i: j, shelves: trocaNaPrateleira(j, s2, layout[j].shelves[s2].map((x, xi) => xi === k2 ? a : x)) },
-                ];
-                const r = avaliar(alts);
-                if (melhora(r)){ aplicar(alts, r); mudou = true; }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // (e) troca prateleiras inteiras entre racks diferentes
-    for (let i = 0; i < layout.length && !acabouTempo(); i++){
-      for (let j = i + 1; j < layout.length; j++){
-        for (let s1 = 0; s1 < layout[i].shelves.length; s1++){
-          for (let s2 = 0; s2 < layout[j].shelves.length; s2++){
-            const alts = [
-              { i, shelves: trocaNaPrateleira(i, s1, layout[j].shelves[s2]) },
-              { i: j, shelves: trocaNaPrateleira(j, s2, layout[i].shelves[s1]) },
-            ];
-            const r = avaliar(alts);
-            if (melhora(r)){ aplicar(alts, r); mudou = true; }
-          }
-        }
-      }
-    }
-
-    // (d) troca os dois miners de uma prateleira de pares por outros dois que sobraram
-    //     (candidatos: os 20 de maior poder e os 20 de maior bônus entre os que sobraram)
-    {
-      const simplesLivres = livres.filter(m => classeSlots(m) === 1);
-      const porPoder = [...simplesLivres].sort((x, y) => poder(y) - poder(x)).slice(0, 20);
-      const porBonus = [...simplesLivres].sort((x, y) => (Number(y.bonus) || 0) - (Number(x.bonus) || 0)).slice(0, 20);
-      const candidatos = [...new Set([...porPoder, ...porBonus])];
-      for (let i = 0; i < layout.length && !acabouTempo(); i++){
-        for (let s = 0; s < layout[i].shelves.length; s++){
-          const sh = layout[i].shelves[s];
-          if (sh.length !== 2) continue;
-          let feito = false;
-          for (let x = 0; x < candidatos.length && !feito; x++){
-            for (let y = x + 1; y < candidatos.length && !feito; y++){
-              if (livres.indexOf(candidatos[x]) === -1 || livres.indexOf(candidatos[y]) === -1) continue;
-              const alts = [{ i, shelves: trocaNaPrateleira(i, s, [candidatos[x], candidatos[y]]) }];
-              const r = avaliar(alts);
-              if (melhora(r)){
-                aplicar(alts, r);
-                livres = livres.filter(m => m !== candidatos[x] && m !== candidatos[y]);
-                livres.push(sh[0], sh[1]);
-                mudou = true;
-                feito = true;
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // (c) troca o formato da prateleira: par de 1 slot <-> miner de 2 slots que sobrou (e vice-versa)
-    for (let i = 0; i < layout.length && !acabouTempo(); i++){
-      for (let s = 0; s < layout[i].shelves.length; s++){
-        const sh = layout[i].shelves[s];
-        if (sh.length === 2){
-          for (let f = 0; f < livres.length; f++){
-            const u = livres[f];
-            if (classeSlots(u) !== 2) continue;
-            const alts = [{ i, shelves: trocaNaPrateleira(i, s, [u]) }];
-            const r = avaliar(alts);
-            if (melhora(r)){
-              aplicar(alts, r);
-              livres.splice(f, 1);
-              livres.push(sh[0], sh[1]);
-              mudou = true;
-              break;
-            }
-          }
-        } else if (classeSlots(sh[0]) === 2){
-          const simplesLivres = livres.filter(m => classeSlots(m) === 1);
-          const porPoder = [...simplesLivres].sort((x, y) => poder(y) - poder(x)).slice(0, 20);
-          const porBonus = [...simplesLivres].sort((x, y) => (Number(y.bonus) || 0) - (Number(x.bonus) || 0)).slice(0, 20);
-          const candidatos = [...new Set([...porPoder, ...porBonus])];
-          let feito = false;
-          for (let x = 0; x < candidatos.length && !feito; x++){
-            for (let y = x + 1; y < candidatos.length && !feito; y++){
-              const alts = [{ i, shelves: trocaNaPrateleira(i, s, [candidatos[x], candidatos[y]]) }];
-              const r = avaliar(alts);
-              if (melhora(r)){
-                aplicar(alts, r);
-                livres = livres.filter(m => m !== candidatos[x] && m !== candidatos[y]);
-                livres.push(sh[0]);
-                mudou = true;
-                feito = true;
-              }
-            }
-          }
-        }
-      }
-    }
+    const arr = arranjarNosRacks(racksSala, escolhidos, poder);
+    if (!arr) break;
+    if (!melhor || arr.total > melhor.total) melhor = { ...arr, escolhidos };
+    P = arr.P; B = arr.B;
   }
-
-  recalcular();
-  return { layout, livres, tempoMs: Date.now() - inicio };
+  return melhor;
 }
 
-// PASSO 8 — só pra EXIBIÇÃO: entre racks de MESMO bônus, tenta colocar as prateleiras mais fortes nos
-// racks que vêm primeiro na ordem de prioridade. CUIDADO: juntar dois miners de mesmo nome e nível num
-// rack que antes não tinha os dois pode fazer um deles perder o bônus (regra do mesmo rack). Por isso,
-// em vez de reagrupar tudo de uma vez só (o que travava o grupo inteiro quando QUALQUER colisão aparecia
-// em algum lugar da divisão — era o caso do Santoku III ficando atrás por causa de outro par colidindo),
-// troca prateleiras DUAS a duas entre os racks do grupo: só aplica cada troca específica se o Total Power
-// da sala continuar EXATAMENTE igual com ela; se uma troca colidir, pula só aquela e tenta as outras, até
-// não achar mais nenhuma troca que melhore a ordem de exibição.
-function igualarEntreRacksMesmoBonus(layout, poder){
-  const poderPrat = sh => sh.reduce((s, m) => s + poder(m), 0);
-  const grupos = new Map(); // % de bônus -> índices dos racks, na ordem de prioridade (já é a ordem do layout)
-  layout.forEach((rk, i) => {
-    const chave = Math.round((rk.pct || 0) * 1000);
-    if (!grupos.has(chave)) grupos.set(chave, []);
-    grupos.get(chave).push(i);
+// Escolha por programação dinâmica. Para cada quantidade de slots usados guarda só os estados que não
+// são superados por outro (mais bônus E mais poder), cortando os que não têm como passar da partida.
+async function escolherPorProgramacaoDinamica(racksSala, pool, poder, capacidade, partida, aoProgredir){
+  const mapa = new Map();
+  pool.forEach(m => {
+    const k = chaveMiner(m.nome, m.nivel);
+    if (!mapa.has(k)) mapa.set(k, { b: Math.round((Number(m.bonus) || 0) * 1000), s: slotsDoMiner(m) >= 2 ? 2 : 1, miners: [] });
+    mapa.get(k).miners.push(m);
   });
-  const novoLayout = layout.map(rk => ({ ...rk, shelves: rk.shelves.slice() }));
-  const somaGrupo = idxs => {
-    let P = 0, B = 0, G = 0;
-    idxs.forEach(i => {
-      const e = estatisticasPrateleiras(novoLayout[i].shelves, novoLayout[i].pct, poder);
-      P += e.p; B += e.b; G += e.g;
-    });
-    return { P, B, G };
-  };
-  grupos.forEach(idxs => {
-    if (idxs.length < 2) return;
-    // v106 — na sala (único modo ativo) a posição entre racks de MESMO bônus não muda P, B nem G, e as colisões
-    // de nome/nível não existem. Então ordena TODAS as prateleiras do grupo de uma vez (mais forte primeiro) e
-    // devolve aos racks na ordem de prioridade, mantendo quantas prateleiras cada rack tem. (Antes eram trocas
-    // duas a duas limitadas a 30 rodadas: com muitos racks de 0% a ordem ficava pela metade, ex.: um miner
-    // de 1 PH/s num rack anterior a um de 2,5 PH/s.)
-    if (escopoSala()){
-      const bonusPrat = sh => sh.reduce((s, m) => s + (Number(m.bonus) || 0), 0);
-      const todas = [];
-      idxs.forEach(i => novoLayout[i].shelves.forEach(sh => todas.push(sh)));
-      todas.sort((a, b) => (poderPrat(b) - poderPrat(a)) || (bonusPrat(b) - bonusPrat(a)));
-      let pos = 0;
-      idxs.forEach(i => {
-        const n = novoLayout[i].shelves.length;
-        novoLayout[i].shelves = todas.slice(pos, pos + n);
-        pos += n;
-      });
-      return;
-    }
-    let mudou = true;
-    let rodadas = 0;
-    while (mudou && rodadas++ < 30){
-      mudou = false;
-      busca:
-      for (let a = 0; a < idxs.length; a++){
-        for (let b = a + 1; b < idxs.length; b++){
-          const ia = idxs[a], ib = idxs[b]; // ia vem antes de ib na ordem de prioridade dos racks
-          const shA = novoLayout[ia].shelves, shB = novoLayout[ib].shelves;
-          for (let sa = 0; sa < shA.length; sa++){
-            for (let sb = 0; sb < shB.length; sb++){
-              const pa = poderPrat(shA[sa]), pb = poderPrat(shB[sb]);
-              if (pb <= pa) continue; // só vale a pena se a prateleira de B for mais forte que a de A
-              const antes = somaGrupo(idxs);
-              const novaA = shA.map((x, xi) => xi === sa ? shB[sb] : x);
-              const novaB = shB.map((x, xi) => xi === sb ? shA[sa] : x);
-              novoLayout[ia].shelves = novaA;
-              novoLayout[ib].shelves = novaB;
-              const depois = somaGrupo(idxs);
-              const igual = Math.abs(depois.P - antes.P) < 1e-6 && (escopoSala() || Math.abs(depois.B - antes.B) < 1e-9) && Math.abs(depois.G - antes.G) < 1e-6;
-              if (igual){
-                mudou = true;
-                break busca; // reinicia a varredura do grupo do zero com o novo estado
-              }
-              novoLayout[ia].shelves = shA; // colidiu (ex.: mesmo tipo nos dois racks) — desfaz e tenta outra
-              novoLayout[ib].shelves = shB;
-            }
-          }
-        }
-      }
-    }
-  });
-  return novoLayout;
-}
+  const tipos = [...mapa.values()];
+  tipos.forEach(t => { t.miners.sort((a, b) => poder(b) - poder(a)); t.d = poder(t.miners[0]) / t.s; });
+  tipos.sort((a, b) => (b.d - a.d) || (b.b - a.b));
 
-// Distribuição final: método dos passos 01 a 05 + reavaliação (6) + trocas (7). Devolve o mesmo
-// formato de antes, mais "etapas" (Total Power depois de cada fase) pra você conferir o ganho.
-// =====================================================================================================
-// v97 — BUSCA EXATA: confere TODAS as combinações possíveis e garante o maior Total Power
-// -----------------------------------------------------------------------------------------------------
-// Total Power (sem Games/Temporary) = P x (1 + B/100) + G
-//   P = poder dos miners colocados; B = soma do bônus de cada TIPO (nome+nível) colocado, contado uma vez
-//   só na sala; G = soma, por rack, do poder do rack x bônus do rack.
-// Fatos que tornam a busca exata possível sem testar bilhão de arranjos:
-//  - sempre vale encher todas as prateleiras (mais um miner nunca piora);
-//  - com o conjunto de miners escolhido, a melhor colocação é por ordem de poder: as prateleiras mais
-//    fortes vão para os racks de maior bônus (rearranjo);
-//  - miners de 1 slot formam prateleiras de 2 (os mais fortes juntos); testo todos os subconjuntos deles;
-//  - então só resta decidir quem fica de fora. Isso é feito por programação dinâmica sobre os miners em
-//    ordem de poder, guardando (quantos já ficaram de fora, bônus acumulado) e, pra cada estado, só as
-//    melhores combinações de (P, G). Estados que não conseguem superar o melhor já achado são cortados.
-// Devolve { melhor: { layout, total } | null, completo } — melhor só vem se superar "totalAtual"; completo = false
-// se estourou o tempo; devolve null se o problema não cabe na busca (muitos miners de 1 slot).
-// =====================================================================================================
-// v104 — busca exata agora aceita QUALQUER quantidade de miners de 1 slot (antes era ignorada com mais de 10),
-// testa as combinações mais promissoras primeiro (cota superior), usa até 30 s e devolve o controle ao navegador
-// pra mostrar o progresso. aoProgredir(texto) é opcional.
-function otimizarExato(racksSala, poolMiners, poder, totalAtual, tempoMaxMs, aoProgredir){
-  return (async () => {
-  const t0 = Date.now();
-  const estourou = () => Date.now() - t0 > tempoMaxMs;
-  let ultimoRespiro = Date.now();
-  // devolve o controle ao navegador ~10x por segundo (a tela não trava nos 30 s) e avisa o progresso
-  const respirar = async (texto) => {
-    if (Date.now() - ultimoRespiro < 100) return;
-    ultimoRespiro = Date.now();
-    if (aoProgredir) aoProgredir(texto);
-    await new Promise(res => setTimeout(res, 0));
-  };
-  const ESC = 1000;      // bônus guardado em milésimos de % (inteiro) na programação dinâmica
-  const MUL = 1e9;       // chave do estado = quantos ficaram de fora x MUL + bônus em milésimos
-
-  // prateleiras de todos os racks, da de maior bônus pra de menor
-  const prats = [];
-  racksSala.forEach((rack, ri) => {
-    const np = Math.floor((rack.slots || 4) / 2);
-    for (let i = 0; i < np; i++) prats.push({ ri, pct: Number(rack.bonus) || 0 });
-  });
-  prats.sort((a, b) => b.pct - a.pct);
-  const N = prats.length;
-  if (!N) return null;
-  const r = prats.map(p => p.pct / 100);
+  // R[s] = soma dos bônus de rack dos s primeiros slots (do maior bônus pro menor)
   const R = [0];
-  r.forEach(x => R.push(R[R.length - 1] + x));
-
-  const duplos = poolMiners.filter(m => classeSlots(m) === 2);
-  const simples = poolMiners.filter(m => classeSlots(m) === 1).sort(compararMinersPorPoder);
-
-  // grupos de duplos do mesmo tipo (mesmo poder e bônus): ficam juntos na ordem de poder
-  const mapaG = new Map();
-  duplos.forEach(m => {
-    const k = chaveMiner(m.nome, m.nivel);
-    if (!mapaG.has(k)) mapaG.set(k, { k, pw: poder(m), b: Number(m.bonus) || 0, miners: [] });
-    mapaG.get(k).miners.push(m);
+  racksSala.forEach(r => {
+    for (let i = 0; i < Math.floor((r.slots || 4) / 2) * 2; i++) R.push(R[R.length - 1] + (Number(r.bonus) || 0) / 100);
   });
-  const grupos = [...mapaG.values()].sort((a, b) => (b.pw - a.pw) || (b.b - a.b) || (a.k < b.k ? -1 : 1));
+  const W = 1 + partida.B / 100; // peso do bônus de rack em relação ao poder
+  const corte = partida.total * 0.999;
 
-  // ---- miners de 1 slot (v101): em vez de testar 2^n subconjuntos, testa quantas cópias de cada TIPO entram
-  // (sempre as mais fortes do tipo) e deixa os mais promissores primeiro, cortando os que não têm como vencer ----
-  const tiposS = new Map();
-  simples.forEach(m => {
-    const k = chaveMiner(m.nome, m.nivel);
-    if (!tiposS.has(k)) tiposS.set(k, { idx: tiposS.size, b: Number(m.bonus) || 0, n: 0 });
-    tiposS.get(k).n++;
-  });
-  const nTS = tiposS.size;
-  const tipoDe = simples.map(m => tiposS.get(chaveMiner(m.nome, m.nivel)).idx);
-  const maxPorTipo = new Array(nTS).fill(0);
-  const bonusTipoS = new Array(nTS).fill(0);
-  tiposS.forEach(t => { maxPorTipo[t.idx] = t.n; bonusTipoS[t.idx] = t.b; });
-  let totalCombos = 1;
-  for (let t = 0; t < nTS; t++){ totalCombos *= (maxPorTipo[t] + 1); if (totalCombos > (1 << 21)) return null; }
+  let listas = Array.from({ length: capacidade + 1 }, () => []);
+  listas[0] = [{ b: 0, p: 0, prev: null, t: -1, q: 0 }];
 
-  const pwSimples = simples.map(m => poder(m));
-  const pwDup = [];                       // poder dos duplos, do maior pro menor
-  grupos.forEach(g => { for (let q = 0; q < g.miners.length; q++) pwDup.push(g.pw); });
-  const PD = [0];
-  pwDup.forEach(x => PD.push(PD[PD.length - 1] + x));
-  const nDup = pwDup.length;
-  let BD = 0;
-  grupos.forEach(g => { BD += g.b; });
-
-  // cota superior de cada combinação de miners de 1 slot (cada parte no seu melhor caso)
-  const combos = [];
-  const qAtual = new Array(nTS).fill(0);
-  const decodifica = (idx) => { for (let t = 0; t < nTS; t++){ const base = maxPorTipo[t] + 1; qAtual[t] = idx % base; idx = Math.floor(idx / base); } };
-  const forcadosDe = (q) => {
-    const cont = new Array(nTS).fill(0);
-    const K = [];
-    for (let i = 0; i < simples.length; i++){
-      const t = tipoDe[i];
-      if (cont[t] < q[t]){ cont[t]++; K.push(simples[i]); }
-    }
-    return K;
-  };
-  for (let idx = 0; idx < totalCombos; idx++){
-    decodifica(idx);
-    let nK = 0, PK = 0, bK = 0;
-    const cont = new Array(nTS).fill(0);
-    const pk = [];
-    for (let i = 0; i < simples.length; i++){
-      const t = tipoDe[i];
-      if (cont[t] < qAtual[t]){ cont[t]++; nK++; PK += pwSimples[i]; pk.push(pwSimples[i]); }
-    }
-    for (let t = 0; t < nTS; t++) if (qAtual[t] > 0) bK += bonusTipoS[t];
-    const nsh = Math.ceil(nK / 2);
-    if (nsh > N) continue;
-    const nd = Math.min(N - nsh, nDup);
-    // prateleiras da cota: pares dos mais fortes + os nd duplos mais fortes, em ordem de poder
-    const forc = [];
-    for (let i = 0; i < pk.length; i += 2) forc.push(pk[i] + (i + 1 < pk.length ? pk[i + 1] : 0));
-    let a = 0, b = 0, pos = 0, Gub = 0;
-    while (pos < N && (a < forc.length || b < nd)){
-      let x;
-      if (b >= nd || (a < forc.length && forc[a] >= pwDup[b])) x = forc[a++]; else x = pwDup[b++];
-      Gub += x * r[pos++];
-    }
-    const ub = (PK + PD[nd]) * (1 + (bK + BD) / 100) + Gub;
-    combos.push({ idx, ub });
-  }
-  combos.sort((x, y) => y.ub - x.ub);
-
-  let melhor = null;      // { total, layout }
-  let incumbente = totalAtual * (1 + 1e-9);   // folga contra ruído de ponto flutuante
-  let interrompido = false;
-  let feitos = 0;
-
-  for (const cb of combos){
-    if (cb.ub <= incumbente) break;           // os próximos têm cota ainda menor: não há como vencer
-    if (estourou()){ interrompido = true; break; }
-    feitos++;
-    await respirar(`Busca exata: combinação ${feitos} de até ${combos.length} (miners de 1 slot)`);
-    decodifica(cb.idx);
-    const K = forcadosDe(qAtual);
-    const forcados = [];
-    for (let i = 0; i < K.length; i += 2){
-      const mem = K.slice(i, i + 2);
-      forcados.push({ pw: mem.reduce((s, m) => s + poder(m), 0), membros: mem });
-    }
-    if (forcados.length > N) continue;
-    const tiposK = new Set();
-    let bForcado = 0;
-    K.forEach(m => { const kk = chaveMiner(m.nome, m.nivel); if (!tiposK.has(kk)){ tiposK.add(kk); bForcado += Number(m.bonus) || 0; } });
-
-    // itens em ordem de poder (empate: forçados antes, grupos juntos)
-    const itens = [];
-    forcados.forEach(f => itens.push({ forcado: true, pw: f.pw, m: 1, f }));
-    grupos.forEach(g => itens.push({ forcado: false, pw: g.pw, m: g.miners.length, g }));
-    itens.sort((a, b) => (b.pw - a.pw) || ((b.forcado ? 1 : 0) - (a.forcado ? 1 : 0)));
-    const M = itens.length;
-    const U = itens.reduce((s, it) => s + it.m, 0);
-    const k = Math.max(0, U - N);                 // quantos duplos ficam de fora
-    if (k > nDup) continue;
-
-    // poder por unidade (em ordem) e somas acumuladas
-    const pwU = [];
-    itens.forEach(it => { for (let q = 0; q < it.m; q++) pwU.push(it.pw); });
-    const PS = [0];
-    pwU.forEach(x => PS.push(PS[PS.length - 1] + x));
-
-    // cota de G pro que falta: item j..j+c-1 nas posições (j-e)..(j-e+c-1)
-    const Gubf = (j, e) => {
-      const c = (U - j) - (k - e);   // quantos dos que faltam ainda ficam nas prateleiras
-      if (c < 0 || e > k) return -1;
-      let s = 0;
-      for (let q = 0; q < c; q++) s += pwU[j + q] * r[j - e + q];
-      return s;
-    };
-    // cota de B pro que falta: maiores bônus entre os grupos restantes
-    const bonusRestante = [];
-    for (let i = 0; i <= M; i++){
-      const arr = [];
-      for (let t = i; t < M; t++) if (!itens[t].forcado) arr.push(itens[t].g.b);
-      arr.sort((a, b) => b - a);
-      const pre = [0];
-      arr.forEach(x => pre.push(pre[pre.length - 1] + x));
-      bonusRestante.push(pre);
-    }
-    const GubCache = new Map();
-    const gubDe = (j, e) => {
-      const key = j * 1000 + e;
-      let v = GubCache.get(key);
-      if (v === undefined){ v = Gubf(j, e); GubCache.set(key, v); }
-      return v;
-    };
-
-    // ---- programação dinâmica ----
-    const bq0 = Math.round(bForcado * ESC);
-    let camada = new Map();   // chave (e, bq) -> lista de { P, G, prev, c }
-    const chave = (e, bq) => e * MUL + bq;
-    camada.set(chave(0, bq0), [{ P: 0, G: 0, prev: null, c: 0, item: -1 }]);
-    let j = 0;
-    let cont = 0;
-    for (let ii = 0; ii < M && !interrompido; ii++){
-      const it = itens[ii];
-      const prox = new Map();
-      for (const [ch, lista] of camada){
-        const e = Math.floor(ch / MUL);
-        const bq = ch - e * MUL;
-        const maxC = it.forcado ? 0 : Math.min(it.m, k - e);
-        for (let c = 0; c <= maxC; c++){
-          const mantidos = it.m - c;
-          const pos0 = j - e;
-          if (pos0 + mantidos > N) continue;
-          const e2 = e + c;
-          const bq2 = bq + (!it.forcado && mantidos > 0 ? Math.round(it.g.b * ESC) : 0);
-          const Padd = it.pw * mantidos;
-          const Gadd = it.pw * (R[pos0 + mantidos] - R[pos0]);
-          const gub = gubDe(j + it.m, e2);
-          if (gub < 0) continue;
-          const bubR = bonusRestante[ii + 1];
-          const cRest = (U - (j + it.m)) - (k - e2);
-          const bRest = bubR[Math.min(Math.max(cRest, 0), bubR.length - 1)];
-          const prem = PS[Math.min(j + it.m + cRest, U)] - PS[j + it.m];
-          for (const st of lista){
-            const P2 = st.P + Padd, G2 = st.G + Gadd;
-            const ub = (P2 + prem) * (1 + (bq2 / ESC + bRest) / 100) + G2 + gub;
-            if (ub <= incumbente) continue;
-            const key = chave(e2, bq2);
-            let l2 = prox.get(key);
-            if (!l2){ l2 = []; prox.set(key, l2); }
-            let dom = false;
-            for (let z = 0; z < l2.length; z++){
-              const x = l2[z];
-              if (x.P >= P2 && x.G >= G2){ dom = true; break; }
-            }
-            if (dom) continue;
-            for (let z = l2.length - 1; z >= 0; z--){ if (P2 >= l2[z].P && G2 >= l2[z].G) l2.splice(z, 1); }
-            l2.push({ P: P2, G: G2, prev: st, c, item: ii });
-          }
-          if ((++cont & 1023) === 0){
-            if (estourou()){ interrompido = true; break; }
-            await respirar(`Busca exata: combinação ${feitos} de até ${combos.length} (miners de 1 slot)`);
-          }
+  for (let ti = 0; ti < tipos.length; ti++){
+    const t = tipos[ti];
+    const somas = [0];
+    t.miners.forEach(m => somas.push(somas[somas.length - 1] + poder(m)));
+    const novas = [];
+    for (let s = 0; s <= capacidade; s++){
+      let atual = listas[s];
+      for (let q = 1; q <= t.miners.length && q * t.s <= s; q++){
+        const s0 = s - q * t.s;
+        if (!listas[s0].length) continue;
+        const ganho = somas[q] + somas[q] / (q * t.s) * (R[s] - R[s0]) / W;
+        const outra = listas[s0].map(e => ({ b: e.b + t.b, p: e.p + ganho, prev: e, t: ti, q }));
+        // junta as duas listas (ordenadas por bônus crescente) e tira os estados superados
+        const junta = [];
+        let i = atual.length - 1, j = outra.length - 1, maxP = -1;
+        while (i >= 0 || j >= 0){
+          let e;
+          if (j < 0 || (i >= 0 && (atual[i].b > outra[j].b || (atual[i].b === outra[j].b && atual[i].p >= outra[j].p)))) e = atual[i--];
+          else e = outra[j--];
+          if (e.p > maxP){ junta.push(e); maxP = e.p; }
         }
-        if (interrompido) break;
+        atual = junta.reverse();
       }
-      camada = prox;
-      j += it.m;
+      novas.push(atual);
     }
-    if (interrompido) break;   // guarda o que já achou nas combinações anteriores
 
-    // melhor estado final (e = k)
-    let melhorFinal = null, melhorTotal = incumbente;
-    for (const [ch, lista] of camada){
-      const e = Math.floor(ch / MUL);
-      if (e !== k) continue;
-      const bq = ch - e * MUL;
-      for (const st of lista){
-        const tot = st.P * (1 + (bq / ESC) / 100) + st.G;
-        if (tot > melhorTotal){ melhorTotal = tot; melhorFinal = st; }
-      }
-    }
-    if (!melhorFinal) continue;
-
-    // reconstrói quem ficou
-    const excluidosPorItem = new Array(M).fill(0);
-    for (let st = melhorFinal; st && st.item >= 0; st = st.prev) excluidosPorItem[st.item] = st.c;
-    const unidades = [];   // { pw, membros }
-    itens.forEach((it, ii) => {
-      if (it.forcado){ unidades.push({ pw: it.pw, membros: it.f.membros }); return; }
-      const ficam = it.m - excluidosPorItem[ii];
-      for (let q = 0; q < ficam; q++) unidades.push({ pw: it.pw, membros: [it.g.miners[q]] });
+    // corte: melhor caso possível do que ainda falta (poder e bônus, cada um no seu máximo)
+    const restantes = tipos.slice(ti + 1);
+    const porPoder = [], porBonus = [];
+    restantes.forEach(x => {
+      x.miners.forEach(m => { for (let i = 0; i < x.s; i++) porPoder.push(poder(m) / x.s); });
+      porBonus.push(x);
     });
-    unidades.sort((a, b) => b.pw - a.pw);
-    const layout = racksSala.map(rack => ({ rack, pct: Number(rack.bonus) || 0, shelves: [] }));
-    unidades.forEach((u, idx) => { layout[prats[idx].ri].shelves.push(u.membros); });
-    incumbente = melhorTotal;
-    melhor = { layout, total: melhorTotal };
+    porBonus.sort((a, b) => b.b / b.s - a.b / a.s);
+    for (let s = 0; s <= capacidade; s++){
+      const livre = capacidade - s;
+      let pr = 0;
+      for (let i = 0; i < livre && i < porPoder.length; i++) pr += porPoder[i] * (1 + (R[s + i + 1] - R[s + i]) / W);
+      let br = 0, resta = livre;
+      for (const x of porBonus){
+        if (resta <= 0) break;
+        br += x.b * Math.min(1, resta / x.s);
+        resta -= x.s;
+      }
+      novas[s] = novas[s].filter(e => totalPowerDe(e.p + pr, (e.b + br) / 1000, 0) >= corte);
+    }
+    listas = novas;
+    if (aoProgredir) aoProgredir(`analisando miners: ${ti + 1} de ${tipos.length}`);
+    await new Promise(res => setTimeout(res, 0));
   }
-  return { melhor, completo: !interrompido };
-  })();
+
+  let fim = null, melhorValor = -Infinity;
+  listas.forEach(l => l.forEach(e => {
+    const v = totalPowerDe(e.p, e.b / 1000, 0);
+    if (v > melhorValor){ melhorValor = v; fim = e; }
+  }));
+  if (!fim) return null;
+  const escolhidos = [];
+  for (let e = fim; e && e.t >= 0; e = e.prev) escolhidos.push(...tipos[e.t].miners.slice(0, e.q));
+  const arr = arranjarNosRacks(racksSala, escolhidos, poder);
+  return arr ? { ...arr, escolhidos } : null;
+}
+
+// Conferência final: troca 1 por 1 (mesmo tamanho), 2 de 1 slot por 1 de 2 slots (e vice-versa) e
+// inclui quem couber, enquanto o Total Power real aumentar
+function conferirTrocas(racksSala, pool, poder, atual){
+  let melhor = atual;
+  const tam = m => slotsDoMiner(m) >= 2 ? 2 : 1;
+  const tentar = (saem, entram) => {
+    const cand = melhor.escolhidos.filter(m => !saem.includes(m)).concat(entram);
+    const arr = arranjarNosRacks(racksSala, cand, poder);
+    if (arr && arr.total > melhor.total * (1 + 1e-12)){ melhor = { ...arr, escolhidos: cand }; return true; }
+    return false;
+  };
+  const passo = () => {
+    const dentro = melhor.escolhidos;
+    const ids = new Set(dentro.map(m => m.id));
+    const fora = pool.filter(m => !ids.has(m.id));
+    for (const f of fora){
+      if (tentar([], [f])) return true;
+      for (const d of dentro) if (tam(d) === tam(f) && tentar([d], [f])) return true;
+    }
+    const d1 = dentro.filter(m => tam(m) === 1), f1 = fora.filter(m => tam(m) === 1);
+    for (const f of fora.filter(m => tam(m) === 2))
+      for (let i = 0; i < d1.length; i++)
+        for (let j = i + 1; j < d1.length; j++) if (tentar([d1[i], d1[j]], [f])) return true;
+    for (const d of dentro.filter(m => tam(m) === 2))
+      for (let i = 0; i < f1.length; i++)
+        for (let j = i + 1; j < f1.length; j++) if (tentar([d], [f1[i], f1[j]])) return true;
+    return false;
+  };
+  for (let n = 0; n < 500 && passo(); n++);
+  return melhor;
 }
 
 async function distribuirMinersNaSala(racksSala, poolMiners, aoProgredir){
@@ -5395,96 +4679,30 @@ async function distribuirMinersNaSala(racksSala, poolMiners, aoProgredir){
     if (v === undefined){ v = poderHsAtual(m); cachePoder.set(m.id, v); }
     return v;
   };
+  const capacidade = racksSala.reduce((s, r) => s + Math.floor((r.slots || 4) / 2) * 2, 0);
 
-  // passos 01 a 05
-  const inicial = distribuirMinersGuloso(racksSala, poolMiners);
-  const layoutInicial = layoutDeResultado(inicial.porRack);
-  const somInicial = somasDoLayout(layoutInicial, poder);
-  const etapas = [{ nome: 'Passos 01 a 05 (método inicial)', total: somInicial.total }];
+  let melhor = partidaRapida(racksSala, poolMiners, poder, capacidade);
+  const etapas = [{ nome: 'Distribuição inicial', total: melhor.total }];
 
-  // passo 6 — reavaliação com poder e bônus finais estimados
-  const duplos = poolMiners.filter(m => slotsDoMiner(m) >= 2).map(m => criarUnidadePrateleira([m]));
-  const simples = [...poolMiners.filter(m => slotsDoMiner(m) < 2)].sort(compararMinersPorPoder);
-  const { tabelaParesPorPoder } = montarTabelasDePares(simples);
-  const unidades = [...tabelaParesPorPoder, ...duplos];
+  const pd = await escolherPorProgramacaoDinamica(racksSala, poolMiners, poder, capacidade, melhor, aoProgredir);
+  if (pd && pd.total > melhor.total) melhor = pd;
+  etapas.push({ nome: 'Análise de todas as combinações (slots x bônus)', total: melhor.total });
 
-  let melhorLayout = layoutInicial;
-  let melhorSom = somInicial;
-  let estP = somInicial.P;
-  let estB = somInicial.B;
-  for (let it = 0; it < 8; it++){
-    const cand = reconstruirComEstimativa(racksSala, unidades, simples, estP, estB);
-    const s = somasDoLayout(cand, poder);
-    if (s.total > melhorSom.total * (1 + EPS_REL)){ melhorLayout = cand; melhorSom = s; }
-    const parou = Math.abs(s.P - estP) <= 1e-9 * Math.max(estP, 1) && Math.abs(s.B - estB) < 1e-9;
-    estP = s.P;
-    estB = s.B;
-    if (parou) break;
-  }
-  etapas.push({ nome: 'Reavaliação com poder e bônus finais estimados', total: melhorSom.total });
+  melhor = conferirTrocas(racksSala, poolMiners, poder, melhor);
+  etapas.push({ nome: 'Conferência por trocas', total: melhor.total });
 
-  // passo 7 — trocas com o Total Power real como juiz, a partir de vários pontos de partida (a melhor
-  // sala da reavaliação, o método inicial e reavaliações com o poder estimado pela metade e em dobro),
-  // ficando com o melhor resultado final
-  const clonar = lay => lay.map(rk => ({ ...rk, shelves: rk.shelves.slice() }));
-  const partidas = [melhorLayout];
-  if (melhorLayout !== layoutInicial) partidas.push(layoutInicial);
-  [0.5, 2].forEach(fator => {
-    partidas.push(reconstruirComEstimativa(racksSala, unidades, simples, melhorSom.P * fator, melhorSom.B * fator));
-  });
-  let ref = null;
-  let somFinal = null;
-  partidas.forEach(part => {
-    const r = melhorarPorTrocas(clonar(part), poolMiners, poder, TEMPO_MAX_REFINO_MS / partidas.length);
-    const sm = somasDoLayout(r.layout, poder);
-    if (!somFinal || sm.total > somFinal.total){ ref = r; somFinal = sm; }
-  });
-  etapas.push({ nome: 'Após trocas entre miners, racks e prateleiras', total: somFinal.total });
-
-  // passo 7b (v97) — busca exata: confere todas as combinações e só troca o resultado se achar algo melhor
-  if (aoProgredir) aoProgredir('Busca exata: preparando as combinações…');
-  const exato = await otimizarExato(racksSala, poolMiners, poder, somFinal.total, TEMPO_MAX_EXATO_MS, aoProgredir);
-  if (!exato){
-    etapas.push({ nome: 'Busca exata não aplicada (combinações de miners de 1 slot demais) — resultado das trocas mantido', total: somFinal.total });
-  }
-  if (exato){
-    if (exato.melhor){
-      ref = { ...ref, layout: exato.melhor.layout };
-      somFinal = somasDoLayout(exato.melhor.layout, poder);
-    }
-    etapas.push({
-      nome: exato.completo ? 'Busca exata (todas as combinações conferidas)' : 'Busca exata interrompida por tempo — resultado das trocas mantido',
-      total: somFinal.total,
-    });
-  }
-
-  // passo 8 — entre racks de mesmo bônus, mostra as prateleiras mais fortes nos que vêm primeiro
-  const layoutFinal = igualarEntreRacksMesmoBonus(ref.layout, poder);
-
-  // converte de volta pro formato usado na tela (slots por rack)
   const colocados = new Set();
-  const porRack = layoutFinal.map(rk0 => {
-    // dentro do rack a ordem das prateleiras não muda o Total Power, então mostra a mais forte primeiro
-    // (maior poder da prateleira; empate: maior bônus)
-    const somaPoderPrat = sh => sh.reduce((t, m) => t + poder(m), 0);
-    const somaBonusPrat = sh => sh.reduce((t, m) => t + (Number(m.bonus) || 0), 0);
-    const rk = { ...rk0, shelves: [...rk0.shelves].sort((a, b) => (somaPoderPrat(b) - somaPoderPrat(a)) || (somaBonusPrat(b) - somaBonusPrat(a))) };
+  const porRack = melhor.layout.map(rk => {
     const combo = rk.shelves.flat();
     if (!combo.length) return { rack: rk.rack, insuficiente: true };
     combo.forEach(m => colocados.add(m.id));
-    const capacidade = rk.rack.slots || 4;
-    const slots = new Array(capacidade).fill(null);
+    const capacidadeRack = rk.rack.slots || 4;
+    const slots = new Array(capacidadeRack).fill(null);
     rk.shelves.forEach((sh, idx) => {
       const pos = idx * 2;
-      if (sh.length === 2){
-        slots[pos] = sh[0];
-        if (pos + 1 < capacidade) slots[pos + 1] = sh[1];
-      } else if (slotsDoMiner(sh[0]) >= 2){
-        slots[pos] = sh[0];
-        if (pos + 1 < capacidade) slots[pos + 1] = sh[0];
-      } else {
-        slots[pos] = sh[0];
-      }
+      slots[pos] = sh[0];
+      if (sh.length === 2) slots[pos + 1] = sh[1];
+      else if (slotsDoMiner(sh[0]) >= 2) slots[pos + 1] = sh[0];
     });
     const poderTotal = combo.reduce((s, m) => s + poder(m), 0);
     const ganhoRack = poderTotal * rk.pct / 100;
@@ -5505,9 +4723,9 @@ async function distribuirMinersNaSala(racksSala, poolMiners, aoProgredir){
 
   return {
     porRack,
-    poderBase: somFinal.P,
-    ganhoRacks: somFinal.G,
-    colBonus: somFinal.B,
+    poderBase: melhor.P,
+    ganhoRacks: melhor.G,
+    colBonus: melhor.B,
     poolRestante: poolMiners.filter(m => !colocados.has(m.id)),
     etapas,
   };
