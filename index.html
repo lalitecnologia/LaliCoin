@@ -136,6 +136,7 @@
   main:has(#screen-miners.active),
   main:has(#screen-rack.active),
   main:has(#screen-calculo.active),
+  main:has(#screen-limite.active),
   main:has(#screen-perfil.active),
   main:has(#screen-configuracao.active){max-width:var(--largura-padrao-telas);}
   .screen{display:none; animation:fade .25s ease;}
@@ -623,6 +624,9 @@
       <button class="tab-btn" data-screen="calculo" onclick="switchScreen('calculo')">
         <span class="ic">▦</span>Cálculo Distribuição
       </button>
+      <button class="tab-btn" data-screen="limite" onclick="switchScreen('limite')">
+        <span class="ic">◔</span>Cálculo Limite
+      </button>
       <button class="tab-btn" data-screen="custobeneficio" onclick="switchScreen('custobeneficio')">
         <span class="ic">$</span>Cálculo Benefício
       </button>
@@ -958,6 +962,31 @@
       <div id="resultado-calculo"></div>
     </section>
 
+    <!-- CÁLCULO LIMITE -->
+    <section id="screen-limite" class="screen">
+      <div class="card">
+        <div class="section-title">Cálculo Limite</div>
+        <p style="font-size:13px; color:var(--muted); line-height:1.5;">
+          Informe o Total Power que não pode ser ultrapassado. O cálculo mostra os miners e racks
+          necessários para chegar o mais perto possível desse valor. O Total Power inclui o poder dos
+          miners, o bônus e o Rack Bonus (Games e Temporary não entram).
+        </p>
+        <div class="field">
+          <label for="limite-valor">Limite de poder</label>
+          <input type="text" inputmode="decimal" id="limite-valor" placeholder="Ex.: 150">
+        </div>
+        <div class="field">
+          <label for="limite-unidade">Unidade</label>
+          <select id="limite-unidade">
+            <option value="PH/s">PH/s</option>
+            <option value="EH/s" selected>EH/s</option>
+          </select>
+        </div>
+        <button class="btn btn-primary" id="botao-calcular-limite" onclick="calcularLimite()">Calcular</button>
+      </div>
+      <div id="resultado-limite"></div>
+    </section>
+
     <!-- CUSTO-BENEFÍCIO -->
     <section id="screen-custobeneficio" class="screen">
       <div class="card">
@@ -1237,7 +1266,7 @@
 /* =========================================================
    VERSÃO DO APP — aumente esse número a cada atualização
    ========================================================= */
-const APP_VERSION = 'v125';
+const APP_VERSION = 'v127';
 document.querySelectorAll('.version-tag').forEach(el => el.textContent = 'LaliCoin ' + APP_VERSION);
 document.querySelectorAll('.version-tag-top').forEach(el => el.textContent = APP_VERSION);
 
@@ -3007,6 +3036,10 @@ function switchScreen(name){
 
   if (name === 'rack'){
     loadCatalogoRacks().then(loadRacks);
+  }
+
+  if (name === 'limite'){
+    if (!controleLimite) document.getElementById('resultado-limite').innerHTML = ''; // evita mostrar resultado antigo (ou de outra conta)
   }
 
   if (name === 'calculo'){
@@ -5067,6 +5100,561 @@ function renderMinersSobrando(poolMiners){
       `).join('')}
     </div>
   `;
+}
+
+/* ================= v126: CÁLCULO LIMITE =================
+   Cópia independente: nada daqui é usado pela aba Cálculo Distribuição.
+   Escolhe miners e racks pra chegar o mais perto possível do Total Power informado, SEM ULTRAPASSAR. */
+
+// Arranja um conjunto de miners nos racks (já em ordem de bônus) e calcula o Total Power.
+// Devolve null se o conjunto não couber.
+function arranjarNosRacksLimite(racksSala, escolhidos, poder){
+  const duplos = [], simples = [], tipos = new Map();
+  let P = 0;
+  for (const m of escolhidos){
+    (slotsDoMiner(m) >= 2 ? duplos : simples).push(m);
+    P += poder(m);
+    tipos.set(chaveMiner(m.nome, m.nivel), Number(m.bonus) || 0);
+  }
+  simples.sort((a, b) => poder(b) - poder(a));
+  const prateleiras = duplos.map(m => ({ membros: [m], pw: poder(m) }));
+  for (let i = 0; i < simples.length; i += 2){
+    const membros = simples.slice(i, i + 2);
+    prateleiras.push({ membros, pw: membros.reduce((s, m) => s + poder(m), 0) });
+  }
+  prateleiras.sort((a, b) => b.pw - a.pw);
+
+  const layout = racksSala.map(rack => ({ rack, pct: Number(rack.bonus) || 0, shelves: [] }));
+  let pos = 0, G = 0;
+  for (const rk of layout){
+    const n = Math.floor((rk.rack.slots || 4) / 2);
+    while (rk.shelves.length < n && pos < prateleiras.length){
+      G += prateleiras[pos].pw * rk.pct / 100;
+      rk.shelves.push(prateleiras[pos++].membros);
+    }
+  }
+  if (pos < prateleiras.length) return null;
+  let B = 0;
+  tipos.forEach(b => { B += b; });
+  return { layout, P, B, G, total: totalPowerDe(P, B, G) };
+}
+
+// Ponto de partida rápido: valoriza cada miner pelo poder e pelo bônus que acrescenta, e repete
+function partidaRapidaLimite(racksSala, pool, poder, capacidade){
+  let P = pool.reduce((s, m) => s + poder(m), 0), B = 0, melhor = null;
+  for (let it = 0; it < 12; it++){
+    const vistos = new Set();
+    const ordem = [...pool].sort((a, b) => poder(b) - poder(a)).map(m => {
+      const k = chaveMiner(m.nome, m.nivel);
+      const novo = vistos.has(k) ? 0 : (Number(m.bonus) || 0);
+      vistos.add(k);
+      return { m, v: (poder(m) * (1 + B / 100) + P * novo / 100) / slotsDoMiner(m) };
+    }).sort((a, b) => b.v - a.v);
+    const escolhidos = [];
+    let usados = 0;
+    for (const { m } of ordem){
+      const s = slotsDoMiner(m) >= 2 ? 2 : 1;
+      if (usados + s <= capacidade){ escolhidos.push(m); usados += s; }
+    }
+    const arr = arranjarNosRacksLimite(racksSala, escolhidos, poder);
+    if (!arr) break;
+    if (!melhor || arr.total > melhor.total) melhor = { ...arr, escolhidos };
+    P = arr.P; B = arr.B;
+  }
+  return melhor;
+}
+
+// Escolha por programação dinâmica. Para cada quantidade de slots usados guarda só os estados que não
+// são superados por outro (mais bônus E mais poder), cortando os que não têm como passar da partida.
+async function escolherPorProgramacaoDinamicaLimite(racksSala, pool, poder, capacidade, partida, aoProgredir){
+  const mapa = new Map();
+  pool.forEach(m => {
+    const k = chaveMiner(m.nome, m.nivel);
+    if (!mapa.has(k)) mapa.set(k, { b: Math.round((Number(m.bonus) || 0) * 1000), s: slotsDoMiner(m) >= 2 ? 2 : 1, miners: [] });
+    mapa.get(k).miners.push(m);
+  });
+  const tipos = [...mapa.values()];
+  tipos.forEach(t => { t.miners.sort((a, b) => poder(b) - poder(a)); t.d = poder(t.miners[0]) / t.s; });
+  tipos.sort((a, b) => (b.d - a.d) || (b.b - a.b));
+
+  // R[s] = soma dos bônus de rack dos s primeiros slots (do maior bônus pro menor)
+  const R = [0];
+  racksSala.forEach(r => {
+    for (let i = 0; i < Math.floor((r.slots || 4) / 2) * 2; i++) R.push(R[R.length - 1] + (Number(r.bonus) || 0) / 100);
+  });
+  const W = 1 + partida.B / 100; // peso do bônus de rack em relação ao poder
+  const corte = partida.total * 0.999;
+
+  let listas = Array.from({ length: capacidade + 1 }, () => []);
+  listas[0] = [{ b: 0, p: 0, prev: null, t: -1, q: 0 }];
+
+  for (let ti = 0; ti < tipos.length; ti++){
+    const t = tipos[ti];
+    const somas = [0];
+    t.miners.forEach(m => somas.push(somas[somas.length - 1] + poder(m)));
+    const novas = [];
+    for (let s = 0; s <= capacidade; s++){
+      let atual = listas[s];
+      for (let q = 1; q <= t.miners.length && q * t.s <= s; q++){
+        const s0 = s - q * t.s;
+        if (!listas[s0].length) continue;
+        const ganho = somas[q] + somas[q] / (q * t.s) * (R[s] - R[s0]) / W;
+        const outra = listas[s0].map(e => ({ b: e.b + t.b, p: e.p + ganho, prev: e, t: ti, q }));
+        // junta as duas listas (ordenadas por bônus crescente) e tira os estados superados
+        const junta = [];
+        let i = atual.length - 1, j = outra.length - 1, maxP = -1;
+        while (i >= 0 || j >= 0){
+          let e;
+          if (j < 0 || (i >= 0 && (atual[i].b > outra[j].b || (atual[i].b === outra[j].b && atual[i].p >= outra[j].p)))) e = atual[i--];
+          else e = outra[j--];
+          if (e.p > maxP){ junta.push(e); maxP = e.p; }
+        }
+        atual = junta.reverse();
+      }
+      novas.push(atual);
+    }
+
+    // corte: melhor caso possível do que ainda falta (poder e bônus, cada um no seu máximo)
+    const restantes = tipos.slice(ti + 1);
+    const porPoder = [], porBonus = [];
+    restantes.forEach(x => {
+      x.miners.forEach(m => { for (let i = 0; i < x.s; i++) porPoder.push(poder(m) / x.s); });
+      porBonus.push(x);
+    });
+    porBonus.sort((a, b) => b.b / b.s - a.b / a.s);
+    for (let s = 0; s <= capacidade; s++){
+      const livre = capacidade - s;
+      let pr = 0;
+      for (let i = 0; i < livre && i < porPoder.length; i++) pr += porPoder[i] * (1 + (R[s + i + 1] - R[s + i]) / W);
+      let br = 0, resta = livre;
+      for (const x of porBonus){
+        if (resta <= 0) break;
+        br += x.b * Math.min(1, resta / x.s);
+        resta -= x.s;
+      }
+      novas[s] = novas[s].filter(e => totalPowerDe(e.p + pr, (e.b + br) / 1000, 0) >= corte);
+    }
+    listas = novas;
+    if (aoProgredir) aoProgredir(`analisando miners: ${ti + 1} de ${tipos.length}`);
+    await new Promise(res => setTimeout(res, 0));
+  }
+
+  let fim = null, melhorValor = -Infinity;
+  listas.forEach(l => l.forEach(e => {
+    const v = totalPowerDe(e.p, e.b / 1000, 0);
+    if (v > melhorValor){ melhorValor = v; fim = e; }
+  }));
+  if (!fim) return null;
+  const escolhidos = [];
+  for (let e = fim; e && e.t >= 0; e = e.prev) escolhidos.push(...tipos[e.t].miners.slice(0, e.q));
+  const arr = arranjarNosRacksLimite(racksSala, escolhidos, poder);
+  return arr ? { ...arr, escolhidos } : null;
+}
+
+// Conferência final: troca 1 por 1 (mesmo tamanho), 2 de 1 slot por 1 de 2 slots (e vice-versa) e
+// inclui quem couber, enquanto o Total Power real aumentar
+function conferirTrocasLimite(racksSala, pool, poder, atual){
+  let melhor = atual;
+  const tam = m => slotsDoMiner(m) >= 2 ? 2 : 1;
+  const tentar = (saem, entram) => {
+    const cand = melhor.escolhidos.filter(m => !saem.includes(m)).concat(entram);
+    const arr = arranjarNosRacksLimite(racksSala, cand, poder);
+    if (arr && arr.total > melhor.total * (1 + 1e-12)){ melhor = { ...arr, escolhidos: cand }; return true; }
+    return false;
+  };
+  const passo = () => {
+    const dentro = melhor.escolhidos;
+    const ids = new Set(dentro.map(m => m.id));
+    const fora = pool.filter(m => !ids.has(m.id));
+    for (const f of fora){
+      if (tentar([], [f])) return true;
+      for (const d of dentro) if (tam(d) === tam(f) && tentar([d], [f])) return true;
+    }
+    const d1 = dentro.filter(m => tam(m) === 1), f1 = fora.filter(m => tam(m) === 1);
+    for (const f of fora.filter(m => tam(m) === 2))
+      for (let i = 0; i < d1.length; i++)
+        for (let j = i + 1; j < d1.length; j++) if (tentar([d1[i], d1[j]], [f])) return true;
+    for (const d of dentro.filter(m => tam(m) === 2))
+      for (let i = 0; i < f1.length; i++)
+        for (let j = i + 1; j < f1.length; j++) if (tentar([d], [f1[i], f1[j]])) return true;
+    return false;
+  };
+  for (let n = 0; n < 500 && passo(); n++);
+  return melhor;
+}
+
+async function distribuirMinersNaSalaLimite(racksSala, poolMiners, aoProgredir){
+  const cachePoder = new Map();
+  const poder = m => {
+    let v = cachePoder.get(m.id);
+    if (v === undefined){ v = poderHsAtual(m); cachePoder.set(m.id, v); }
+    return v;
+  };
+  const capacidade = racksSala.reduce((s, r) => s + Math.floor((r.slots || 4) / 2) * 2, 0);
+  let melhor = partidaRapidaLimite(racksSala, poolMiners, poder, capacidade);
+  const pd = await escolherPorProgramacaoDinamicaLimite(racksSala, poolMiners, poder, capacidade, melhor, aoProgredir);
+  if (pd && pd.total > melhor.total) melhor = pd;
+  return conferirTrocasLimite(racksSala, poolMiners, poder, melhor);
+}
+
+// Busca o conjunto de miners cujo Total Power fica mais perto do limite, sem passar dele.
+// Empate no resultado: fica o que usa menos miners.
+// v127: sem limite de tempo. Só para quando chega no limite ou quando o usuário manda interromper.
+// folga = diferença que já conta como "chegou no limite"
+async function buscarAteLimite(racksSala, pool, limite, folga, controle, aoProgredir, escolhidosDoMaximo){
+  const cache = new Map();
+  const poder = m => {
+    let v = cache.get(m.id);
+    if (v === undefined){ v = poderHsAtual(m); cache.set(m.id, v); }
+    return v;
+  };
+  const tam = m => slotsDoMiner(m) >= 2 ? 2 : 1;
+  let semente = 12345; // sorteio usado pra variar os pontos de partida
+  const sorte = () => (semente = (semente * 48271) % 2147483647) / 2147483647;
+  const embaralhar = lista => {
+    const l = [...lista];
+    for (let i = l.length - 1; i > 0; i--){ const j = Math.floor(sorte() * (i + 1)); [l[i], l[j]] = [l[j], l[i]]; }
+    return l;
+  };
+  const montar = escolhidos => {
+    const arr = arranjarNosRacksLimite(racksSala, escolhidos, poder);
+    return arr && arr.total <= limite ? { ...arr, escolhidos } : null;
+  };
+  let ultimoRespiro = Date.now();
+
+  let melhor = montar([]);
+  let atual = melhor;
+  // guarda o melhor na mesma hora, pra interrupção nunca perder o que já foi achado
+  const guardar = arr => {
+    const margem = limite * 1e-12;
+    if (arr.total > melhor.total + margem ||
+        (Math.abs(arr.total - melhor.total) <= margem && arr.escolhidos.length < melhor.escolhidos.length)) melhor = arr;
+  };
+  const acabou = () => controle.parar || limite - melhor.total < folga;
+  // devolve o controle ao navegador, pra tela atualizar e o botão de interromper funcionar
+  const respirar = async () => {
+    if (Date.now() - ultimoRespiro < 100) return;
+    ultimoRespiro = Date.now();
+    if (aoProgredir) aoProgredir(melhor);
+    await new Promise(res => setTimeout(res, 0));
+  };
+  // nenhum miner cabe sozinho: não há o que procurar
+  if (!pool.some(m => montar([m]))) return melhor;
+  const tentar = (saem, entram) => {
+    const cand = montar(atual.escolhidos.filter(m => !saem.includes(m)).concat(entram));
+    if (cand && cand.total > atual.total * (1 + 1e-12)){ atual = cand; guardar(cand); return true; }
+    return false;
+  };
+  const passo = () => {
+    const dentro = embaralhar(atual.escolhidos);
+    const ids = new Set(dentro.map(m => m.id));
+    const fora = embaralhar(pool.filter(m => !ids.has(m.id)));
+    for (const f of fora){
+      if (tentar([], [f])) return true;
+      for (const d of dentro) if (tentar([d], [f])) return true;
+    }
+    // trocas de 2 por 1 e de 1 por 2 (amostra)
+    for (let n = 0; n < 600 && dentro.length && fora.length > 1; n++){
+      const d1 = dentro[Math.floor(sorte() * dentro.length)], d2 = dentro[Math.floor(sorte() * dentro.length)];
+      const f1 = fora[Math.floor(sorte() * fora.length)], f2 = fora[Math.floor(sorte() * fora.length)];
+      if (f1 !== f2 && tentar([d1], [f1, f2])) return true;
+      if (d1 !== d2 && tentar([d1, d2], [f1])) return true;
+      if (d1 !== d2 && f1 !== f2 && tentar([d1, d2], [f1, f2])) return true;
+    }
+    return false;
+  };
+
+  // limite perto do máximo: desce a partir da distribuição máxima, uma troca (ou retirada) por vez,
+  // até ficar dentro do limite, perdendo o mínimo possível
+  if (escolhidosDoMaximo){
+    let base = [...escolhidosDoMaximo];
+    while (base.length && !acabou()){
+      const ids = new Set(base.map(m => m.id));
+      const fora = pool.filter(m => !ids.has(m.id));
+      let dentroDoLimite = null, acima = null;
+      for (const d of base){
+        const sem = base.filter(m => m !== d);
+        for (const f of [null, ...fora]){
+          const cand = f ? sem.concat(f) : sem;
+          const arr = arranjarNosRacksLimite(racksSala, cand, poder);
+          if (!arr) continue;
+          if (arr.total <= limite){
+            if (!dentroDoLimite || arr.total > dentroDoLimite.total) dentroDoLimite = { ...arr, escolhidos: cand };
+          } else if (!acima || arr.total < acima.total) acima = { ...arr, escolhidos: cand };
+        }
+      }
+      if (dentroDoLimite){ guardar(dentroDoLimite); break; }
+      if (!acima) break;
+      base = acima.escolhidos;
+      await respirar();
+    }
+    // refina o que achou descendo
+    atual = melhor;
+    while (!acabou() && passo()) await respirar();
+  }
+
+  for (let rodada = 0; !acabou(); rodada++){
+    // ponto de partida: alterna entre começar do zero e mexer no melhor já achado
+    let base = [];
+    if (rodada % 3 !== 0) base = embaralhar(melhor.escolhidos).slice(Math.min(melhor.escolhidos.length, 2 + (rodada % 5)));
+    atual = montar(base) || montar([]);
+    const ordem = rodada === 0 ? [...pool].sort((a, b) => poder(b) - poder(a)) : embaralhar(pool);
+    for (const m of ordem){
+      if (!atual.escolhidos.includes(m)) tentar([], [m]);
+    }
+    while (!acabou() && passo()) await respirar();
+    guardar(atual);
+    await respirar();
+  }
+  return melhor;
+}
+
+// converte o arranjo pro formato da tela (slots por rack)
+function porRackLimite(arr){
+  return arr.layout.map(rk => {
+    const combo = rk.shelves.flat();
+    if (!combo.length) return { rack: rk.rack, insuficiente: true };
+    const capacidade = rk.rack.slots || 4;
+    const slots = new Array(capacidade).fill(null);
+    rk.shelves.forEach((sh, idx) => {
+      slots[idx * 2] = sh[0];
+      if (sh.length === 2) slots[idx * 2 + 1] = sh[1];
+      else if (slotsDoMiner(sh[0]) >= 2) slots[idx * 2 + 1] = sh[0];
+    });
+    const poderTotal = combo.reduce((s, m) => s + poderHsAtual(m), 0);
+    return { rack: rk.rack, resultado: {
+      combo, slots, poderTotal, bonusRack: rk.pct,
+      poderRack: poderTotal * (1 + rk.pct / 100), unidadeRef: unidadeReferencia(combo),
+    } };
+  });
+}
+
+function lerNumeroLimite(texto){
+  let t = String(texto || '').trim().replace(/\s/g, '');
+  if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+  return Number(t);
+}
+
+const AVISO_LIMITE_MS = 30000; // depois disso pergunta se quer interromper
+let controleLimite = null;     // cálculo em andamento
+
+function interromperLimite(){
+  if (controleLimite) controleLimite.parar = true;
+  fecharAvisoLimite();
+}
+
+function fecharAvisoLimite(){
+  const aviso = document.getElementById('aviso-limite');
+  if (aviso) aviso.remove();
+}
+
+function abrirAvisoLimite(){
+  fecharAvisoLimite();
+  const aviso = document.createElement('div');
+  aviso.id = 'aviso-limite';
+  aviso.style.cssText = 'position:fixed; inset:0; z-index:9999; background:rgba(0,0,0,0.6); display:flex; align-items:center; justify-content:center; padding:16px;';
+  aviso.innerHTML = `
+    <div class="card" style="max-width:420px; width:100%; margin:0; background:var(--surface); border-color:var(--gold-dim);">
+      <div class="section-title">O cálculo passou de 30 segundos</div>
+      <p style="font-size:14px; line-height:1.5;">Deseja interromper e ficar com o maior poder encontrado até agora?</p>
+      <button class="btn btn-primary" onclick="interromperLimite()">Interromper e usar este resultado</button>
+      <button class="btn" style="margin-top:8px;" onclick="fecharAvisoLimite()">Continuar calculando</button>
+    </div>`;
+  document.body.appendChild(aviso);
+}
+
+async function calcularLimite(){
+  if (controleLimite) return;
+  const box = document.getElementById('resultado-limite');
+  const botao = document.getElementById('botao-calcular-limite');
+  const numero = lerNumeroLimite(document.getElementById('limite-valor').value);
+  const unidade = document.getElementById('limite-unidade').value;
+  if (!(numero > 0)){ showToast('Informe o limite de poder.'); return; }
+  const limite = paraHs(numero, unidade);
+  const aviso = texto => { box.innerHTML = `<div class="card"><div class="empty-state">${escapeHtml(texto)}</div></div>`; };
+  const controle = { parar: false };
+  controleLimite = controle;
+  botao.disabled = true;
+  let relogio = null, perguntar = null;
+  try {
+    aviso('Carregando dados atualizados...');
+    await loadMiners();
+    await loadRacks();
+    const dono = uidDados();
+    const racks = ordenarRacksPorPrioridade(myRacks.filter(r => r.ativo !== false));
+    const pool = myMiners.filter(m => m.usar_rack !== false && m.ativo !== false).sort(compararMinersPorPoder);
+    if (!racks.length || !pool.length){ aviso('É preciso ter pelo menos um rack e um miner ativos.'); return; }
+
+    // o quadro de andamento é montado uma vez só; depois só os textos mudam (senão o botão não responde)
+    box.innerHTML = `
+      <div class="card">
+        <div class="empty-state">Calculando…</div>
+        <div class="result-summary" style="flex-wrap:wrap; gap:14px;">
+          <div class="metric"><div class="val" id="limite-parcial">-</div><div class="lbl">Maior poder até agora</div></div>
+          <div class="metric"><div class="val" id="limite-tempo">0 s</div><div class="lbl">Tempo de cálculo</div></div>
+        </div>
+        <button class="btn" onclick="interromperLimite()">Interromper e usar o melhor até agora</button>
+      </div>`;
+    const inicio = Date.now();
+    relogio = setInterval(() => {
+      const el = document.getElementById('limite-tempo');
+      if (el) el.textContent = Math.floor((Date.now() - inicio) / 1000) + ' s';
+    }, 500);
+
+    // se o limite é maior ou igual ao máximo possível, mostra a distribuição máxima
+    const maximo = await distribuirMinersNaSalaLimite(racks, pool, () => {});
+    const acimaDoMaximo = limite >= maximo.total;
+    let res = maximo;
+    if (!acimaDoMaximo){
+      perguntar = setTimeout(abrirAvisoLimite, Math.max(0, AVISO_LIMITE_MS - (Date.now() - inicio)));
+      res = await buscarAteLimite(racks, pool, limite, paraHs(0.000001, unidade), controle, melhor => {
+        const el = document.getElementById('limite-parcial');
+        if (el && melhor.escolhidos.length) el.textContent = formatarPoderExatoLimite(melhor.total, unidade);
+      }, limite > maximo.total * 0.8 ? maximo.escolhidos : null);
+    }
+    if (dono !== uidDados()){ box.innerHTML = ''; return; } // trocou de conta durante o cálculo
+    if (!res.escolhidos.length){
+      aviso(controle.parar ? 'Cálculo interrompido antes de encontrar um resultado.' : 'Nenhum miner cabe nesse limite: até o menor deles ultrapassa o valor informado.');
+      return;
+    }
+    renderResultadoLimite(res, limite, acimaDoMaximo, controle.parar);
+  } catch (e){
+    console.error(e);
+    aviso('Não foi possível calcular. Tente novamente.');
+  } finally {
+    clearInterval(relogio);
+    clearTimeout(perguntar);
+    fecharAvisoLimite();
+    controleLimite = null;
+    botao.disabled = false;
+  }
+}
+
+// 6 casas, sempre cortado pra baixo (nunca aparenta passar do limite)
+function formatarPoderExatoLimite(v, un){
+  return (Math.floor(v / paraHs(1, un) * 1e6 + 1e-3) / 1e6).toLocaleString('pt-BR', { maximumFractionDigits: 6 }) + ' ' + un;
+}
+
+function renderResultadoLimite(res, limite, acimaDoMaximo, interrompido){
+  const box = document.getElementById('resultado-limite');
+  const resultadosPorRack = porRackLimite(res);
+  const un = document.getElementById('limite-unidade').value;
+  const exato = v => formatarPoderExatoLimite(v, un);
+  const metrica = (val, lbl) => `<div class="metric"><div class="val">${val}</div><div class="lbl">${lbl}</div></div>`;
+  const resumo = `
+    <div class="card" style="border-color:var(--gold-dim); background:rgba(232,185,62,0.05);">
+      <div class="section-title">Resultado do cálculo limite</div>
+      <div class="result-summary" style="flex-wrap:wrap; gap:14px;">
+        ${metrica(exato(limite), 'Limite informado')}
+        ${metrica(exato(res.total), 'Total Power alcançado')}
+        ${metrica(formatarPoder(limite - res.total), 'Faltou para o limite')}
+        ${metrica(formatarPoder(res.P), 'Poder dos miners')}
+        ${metrica(res.B.toFixed(2) + '%', 'Poder bônus')}
+        ${metrica(formatarPoder(res.G), 'Rack Bonus')}
+        ${metrica(res.escolhidos.length, 'Miner(s) necessário(s)')}
+        ${metrica(resultadosPorRack.filter(x => x.resultado).length, 'Rack(s) necessário(s)')}
+      </div>
+      ${interrompido ? '<p class="hint" style="margin:10px 0 0; text-align:left;">Cálculo interrompido por você. Este é o maior poder encontrado até aquele momento.</p>' : ''}
+      ${acimaDoMaximo ? '<p class="hint" style="margin:10px 0 0; text-align:left;">O limite é igual ou maior que o máximo que seus miners e racks ativos alcançam. Esta é a distribuição máxima.</p>' : ''}
+    </div>
+  `;
+
+  const valorRackTexto = (rack) => rack.valor !== null && rack.valor !== undefined
+    ? ` · ${fmtValorCompleto(rack.valor)} ${rack.moeda || 'RLT'}`
+    : '';
+
+  box.innerHTML = resumo + resultadosPorRack.map((item, indiceRack) => {
+    // v107 — nomenclatura "Room: X / Rack: Y": a Room 1 comporta 12 racks e as demais 18 racks cada
+    // (ex.: 13º rack = Room 2 / Rack 1; 30º = Room 2 / Rack 18; 31º = Room 3 / Rack 1)
+    const nSeq = indiceRack + 1;
+    const numRoom = nSeq <= 12 ? 1 : 2 + Math.floor((nSeq - 13) / 18);
+    const numRackNaRoom = nSeq <= 12 ? nSeq : ((nSeq - 13) % 18) + 1;
+    const prefixoSala = `Room: ${numRoom} / Rack: ${numRackNaRoom} - `;
+    const cabecalhoSala = '';
+    if (item.insuficiente) return ''; // rack não é necessário pra chegar no limite
+    const r = item.resultado;
+    const capacidade = item.rack.slots || 4;
+
+    // monta as prateleiras direto a partir do layout físico real (r.slots) que foi usado pra escolher —
+    // garante que a exibição bate exatamente com a lógica que decidiu quem entra em cada rack
+    const prateleiras = [];
+    for (let i = 0; i < capacidade; i += 2){
+      const a = r.slots[i];
+      const b = (i + 1 < capacidade) ? r.slots[i + 1] : undefined;
+      const inicio = i + 1;
+      const fim = Math.min(i + 2, capacidade);
+      if (a && b && a === b){
+        prateleiras.push({ inicio, fim, tipo: 'inteira', a });
+      } else if (a && b){
+        prateleiras.push({ inicio, fim, tipo: 'dupla', a, b });
+      } else if (a || b){
+        prateleiras.push({ inicio, fim, tipo: 'parcial', a: a || b });
+      } else {
+        prateleiras.push({ inicio, fim, tipo: 'vazia' });
+      }
+    }
+
+    const celulaMiner = (m, numSlot) => `
+      <div class="slot-cell">
+        <div class="num">SLOT ${numSlot}</div>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin:3px 0 5px;">
+          <div class="name" style="margin:0;">${escapeHtml(nomeComNivel(m))}</div>
+          ${m.foto ? `<img src="${m.foto}" alt="" class="miner-thumb" style="width:100px; height:50px; flex-shrink:0;">` : ''}
+        </div>
+        <div class="stat">Poder <b>${fmtNum(m.poder)} ${m.unidade || 'H/s'}</b></div>
+        <div class="stat">Bônus <b>${fmtNum(m.bonus)}%</b></div>
+        <div class="stat">${m.pode_vendido ? 'PV' : 'NPV'}</div>
+      </div>`;
+    const celulaVazia = (numSlot) => `
+      <div class="slot-cell vazio">SLOT ${numSlot} · vazio</div>`;
+
+    return cabecalhoSala + `
+      <div class="card">
+        <div class="cb-group-title" style="margin-top:0;">${prefixoSala}${escapeHtml(nomeComNivel(item.rack))} ${capacidade} ${fmtNum(item.rack.bonus)}%${valorRackTexto(item.rack)}</div>
+        <div class="estante">
+          ${prateleiras.map((p, i) => `
+            <div class="prateleira">
+              <div class="prateleira-label">Prateleira ${i + 1} (slots ${p.inicio}${p.fim !== p.inicio ? '-' + p.fim : ''})</div>
+              ${p.tipo === 'inteira' ? `
+                <div class="slot-cell inteira">
+                  <div class="num">SLOT ${p.inicio} e ${p.fim} · ocupa a prateleira inteira</div>
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin:3px 0 5px;">
+                    <div class="name" style="margin:0;">${escapeHtml(nomeComNivel(p.a))}</div>
+                    ${p.a.foto ? `<img src="${p.a.foto}" alt="" class="miner-thumb" style="width:100px; height:50px; flex-shrink:0;">` : ''}
+                  </div>
+                  <div class="stat">Poder <b>${fmtNum(p.a.poder)} ${p.a.unidade || 'H/s'}</b></div>
+                  <div class="stat">Bônus <b>${fmtNum(p.a.bonus)}%</b></div>
+                  <div class="stat">${p.a.pode_vendido ? 'PV' : 'NPV'}</div>
+                </div>
+              ` : p.tipo === 'dupla' ? `
+                ${celulaMiner(p.a, p.inicio)}
+                ${celulaMiner(p.b, p.fim)}
+                <div class="stat" style="grid-column:1 / -1; text-align:center; padding-top:4px; border-top:1px dashed var(--border); margin-top:2px;">
+                  Soma da prateleira (poder) <b>${formatarPoder(scoreMiner(p.a) + scoreMiner(p.b))}</b>
+                </div>
+              ` : p.tipo === 'parcial' ? `
+                ${celulaMiner(p.a, p.inicio)}
+                ${celulaVazia(p.fim)}
+              ` : `
+                ${celulaVazia(p.inicio)}
+                ${p.fim !== p.inicio ? celulaVazia(p.fim) : ''}
+              `}
+            </div>
+          `).join('')}
+        </div>
+        <div class="result-summary">
+          <div class="metric">
+            <div class="val">${formatarPoderDesde(r.poderTotal, r.unidadeRef)}</div>
+            <div class="lbl">Poder total</div>
+          </div>
+          <div class="metric">
+            <div class="val">${formatarPoderDesde(r.poderRack, r.unidadeRef)}</div>
+            <div class="lbl">Poder c/ bônus do rack (${fmtNum(r.bonusRack)}%)</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
 }
 
 /* ---------------- Exportação em .txt (pra conferência externa) ---------------- */
